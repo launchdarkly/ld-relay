@@ -52,17 +52,13 @@ func TestWebsocketURLRejectsUnusableSchemes(t *testing.T) {
 }
 
 func TestNewValidatesItsParameters(t *testing.T) {
-	provider := func() (string, []wire.HelloScope) { return "sdk-env", nil }
 	streamURI, err := url.Parse("http://127.0.0.1:8123")
 	require.NoError(t, err)
 
-	_, err = New(Params{Hello: provider})
+	_, err = New(Params{})
 	assert.Error(t, err, "a session needs somewhere to connect")
 
 	_, err = New(Params{StreamURI: streamURI})
-	assert.Error(t, err, "a session needs to know what to put in its hello")
-
-	_, err = New(Params{StreamURI: streamURI, Hello: provider})
 	assert.NoError(t, err)
 }
 
@@ -187,16 +183,29 @@ func startServer(t *testing.T, script func(*serverConn)) (*url.URL, <-chan int) 
 	return streamURI, accepted
 }
 
-func startSession(t *testing.T, streamURI *url.URL, params Params) (*Session, context.Context) {
+// helloFunc supplies a test's handshakes, one call per HelloRequest.
+type helloFunc func() (root string, scopes []wire.HelloScope)
+
+func defaultHello() (string, []wire.HelloScope) {
+	return "sdk-env", []wire.HelloScope{{Key: "sdk-env"}}
+}
+
+// testSession is a running session whose hello requests are answered on the test's behalf.
+// Every other message reaches the test through messages, in order.
+type testSession struct {
+	*Session
+	messages chan any
+}
+
+// startSession runs a session. A nil hello presents the environment key alone.
+func startSession(t *testing.T, streamURI *url.URL, params Params, hello helloFunc) (*testSession, context.Context) {
 	t.Helper()
 	params.StreamURI = streamURI
-	if params.Hello == nil {
-		params.Hello = func() (string, []wire.HelloScope) {
-			return "sdk-env", []wire.HelloScope{{Key: "sdk-env"}}
-		}
-	}
 	if params.Logger == nil {
 		params.Logger = slog.New(slog.DiscardHandler)
+	}
+	if hello == nil {
+		hello = defaultHello
 	}
 	session, err := New(params)
 	require.NoError(t, err)
@@ -204,14 +213,26 @@ func startSession(t *testing.T, streamURI *url.URL, params Params) (*Session, co
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go session.Run(ctx)
-	return session, ctx
+
+	ts := &testSession{Session: session, messages: make(chan any, messageBuffer)}
+	go func() {
+		defer close(ts.messages)
+		for msg := range session.Messages() {
+			if request, ok := msg.(HelloRequest); ok {
+				request.Answer(hello())
+				continue
+			}
+			ts.messages <- msg
+		}
+	}()
+	return ts, ctx
 }
 
 // expect reads the next value from the session, failing the test if none arrives.
-func expect[T any](t *testing.T, session *Session) T {
+func expect[T any](t *testing.T, session *testSession) T {
 	t.Helper()
 	select {
-	case msg, ok := <-session.Messages():
+	case msg, ok := <-session.messages:
 		require.True(t, ok, "the session closed its channel while a %T was expected", *new(T))
 		require.IsType(t, *new(T), msg, "unexpected message %#v", msg)
 		return msg.(T)
@@ -239,13 +260,12 @@ func TestHelloCarriesTheRootTheScopesAndTheirStates(t *testing.T) {
 		Capabilities: []string{wire.CapabilityBatchRefs, wire.CapabilityZstd},
 		RelayVersion: "9.0.0-rc.7",
 		InstanceID:   "instance-abc",
-		Hello: func() (string, []wire.HelloScope) {
-			return "sdk-env", []wire.HelloScope{
-				{Key: "sdk-env"},
-				{Key: "sdk-viewA", State: "sel-1"},
-				{Key: "mob-viewA"},
-			}
-		},
+	}, func() (string, []wire.HelloScope) {
+		return "sdk-env", []wire.HelloScope{
+			{Key: "sdk-env"},
+			{Key: "sdk-viewA", State: "sel-1"},
+			{Key: "mob-viewA"},
+		}
 	})
 
 	hello := <-hellos
@@ -263,12 +283,10 @@ func TestHelloCarriesTheRootTheScopesAndTheirStates(t *testing.T) {
 
 	connected := expect[Connected](t, session)
 	assert.Equal(t, "payload-1", connected.Welcome.Base)
-	assert.Equal(t, []string{"sdk-env", "sdk-viewA", "mob-viewA"}, connected.Presented,
-		"Connected names what this attempt presented, in stream order with the messages")
 }
 
-// The provider is consulted per attempt, so a reconnect presents whatever the caller wants
-// served now, with the selectors recorded since the last handshake.
+// The consumer is asked per attempt, so a reconnect presents whatever it wants served now,
+// with the selectors recorded since the last handshake.
 func TestReconnectPresentsTheCurrentDesiredSet(t *testing.T) {
 	hellos := make(chan wire.Hello, 4)
 	streamURI, accepted := startServer(t, func(c *serverConn) {
@@ -282,17 +300,15 @@ func TestReconnectPresentsTheCurrentDesiredSet(t *testing.T) {
 	})
 
 	attempt := 0
-	_, _ = startSession(t, streamURI, Params{
-		Hello: func() (string, []wire.HelloScope) {
-			attempt++
-			if attempt == 1 {
-				return "sdk-env", []wire.HelloScope{{Key: "sdk-env"}}
-			}
-			return "sdk-env", []wire.HelloScope{
-				{Key: "sdk-env", State: "sel-9"},
-				{Key: "sdk-viewB"},
-			}
-		},
+	_, _ = startSession(t, streamURI, Params{}, func() (string, []wire.HelloScope) {
+		attempt++
+		if attempt == 1 {
+			return "sdk-env", []wire.HelloScope{{Key: "sdk-env"}}
+		}
+		return "sdk-env", []wire.HelloScope{
+			{Key: "sdk-env", State: "sel-9"},
+			{Key: "sdk-viewB"},
+		}
 	})
 
 	require.Equal(t, 1, <-accepted)
@@ -307,10 +323,56 @@ func TestReconnectPresentsTheCurrentDesiredSet(t *testing.T) {
 	}, second.Scopes)
 }
 
-func TestHandshakeRefusesToSendAnUnusableHello(t *testing.T) {
-	streamURI, _ := startServer(t, func(c *serverConn) { c.wait() })
+// Each attempt asks for its hello after the previous attempt's Disconnected, and the session
+// does not dial until the request is answered. A consumer can therefore build the hello from
+// state that already reflects everything the old connection said.
+func TestEachAttemptAsksForItsHelloAfterThePreviousAttemptEnds(t *testing.T) {
+	streamURI, accepted := startServer(t, func(c *serverConn) {
+		if _, err := c.readHello(); err != nil {
+			return
+		}
+		_ = c.welcome()
+		// Return at once, closing the connection, so the session reconnects.
+	})
+	session, err := New(Params{StreamURI: streamURI, Logger: slog.New(slog.DiscardHandler)})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go session.Run(ctx)
 
-	for name, provider := range map[string]HelloProvider{
+	next := func() any {
+		t.Helper()
+		select {
+		case msg := <-session.Messages():
+			return msg
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for a message")
+			return nil
+		}
+	}
+
+	first, ok := next().(HelloRequest)
+	require.True(t, ok, "an attempt starts with a hello request")
+	select {
+	case <-accepted:
+		t.Fatal("the session dialed before its hello request was answered")
+	case <-time.After(100 * time.Millisecond):
+	}
+	first.Answer(defaultHello())
+	require.Equal(t, 1, <-accepted)
+
+	_, ok = next().(Connected)
+	require.True(t, ok)
+	_, ok = next().(Disconnected)
+	require.True(t, ok)
+	_, ok = next().(HelloRequest)
+	assert.True(t, ok, "the next attempt asks again, after the previous one ended")
+}
+
+// A hello that could serve nothing is refused before any connection is made, and the attempt
+// still reports why.
+func TestAnUnusableHelloIsRefusedWithoutDialing(t *testing.T) {
+	for name, hello := range map[string]helloFunc{
 		"no root": func() (string, []wire.HelloScope) {
 			return "", []wire.HelloScope{{Key: "sdk-env"}}
 		},
@@ -318,18 +380,15 @@ func TestHandshakeRefusesToSendAnUnusableHello(t *testing.T) {
 		"no scopes": func() (string, []wire.HelloScope) { return "sdk-env", nil },
 	} {
 		t.Run(name, func(t *testing.T) {
-			session, err := New(Params{
-				StreamURI: streamURI, Hello: provider,
-				Logger: slog.New(slog.DiscardHandler),
-			})
-			require.NoError(t, err)
+			streamURI, accepted := startServer(t, func(c *serverConn) { c.wait() })
 
-			socket, err := session.dial(context.Background(), newReconnectPolicy())
-			require.NoError(t, err)
-			defer socket.CloseNow()
-
-			_, _, err = session.handshake(context.Background(), socket, newReconnectPolicy())
-			assert.Error(t, err)
+			session, _ := startSession(t, streamURI, Params{}, hello)
+			assert.Error(t, expect[Disconnected](t, session).Err)
+			select {
+			case <-accepted:
+				t.Fatal("the session dialed with an unusable hello")
+			default:
+			}
 		})
 	}
 }
@@ -351,7 +410,6 @@ func TestARefusedDialIsClassifiedByItsStatus(t *testing.T) {
 
 			session, err := New(Params{
 				StreamURI: mustParse(t, server.URL),
-				Hello:     func() (string, []wire.HelloScope) { return "sdk-env", nil },
 				Logger:    slog.New(slog.DiscardHandler),
 			})
 			require.NoError(t, err)
@@ -387,7 +445,7 @@ func TestDataMessagesReachTheConsumerInOrder(t *testing.T) {
 		c.wait()
 	})
 
-	session, _ := startSession(t, streamURI, Params{})
+	session, _ := startSession(t, streamURI, Params{}, nil)
 
 	expect[Connected](t, session)
 
@@ -429,7 +487,7 @@ func TestHeartbeatsAreAcknowledgedAndNotForwarded(t *testing.T) {
 		c.wait()
 	})
 
-	session, _ := startSession(t, streamURI, Params{})
+	session, _ := startSession(t, streamURI, Params{}, nil)
 	expect[Connected](t, session)
 
 	assert.Equal(t, "heartbeat-ack", (<-acks)["t"])
@@ -456,7 +514,7 @@ func TestSilenceIsTreatedAsALostConnection(t *testing.T) {
 		c.wait()
 	})
 
-	session, _ := startSession(t, streamURI, Params{})
+	session, _ := startSession(t, streamURI, Params{}, nil)
 
 	require.Equal(t, 1, <-accepted)
 	expect[Connected](t, session)
@@ -479,7 +537,7 @@ func TestUnrecognizedMessagesAreIgnoredWithoutDroppingTheConnection(t *testing.T
 		c.wait()
 	})
 
-	session, _ := startSession(t, streamURI, Params{})
+	session, _ := startSession(t, streamURI, Params{}, nil)
 	expect[Connected](t, session)
 	assert.Equal(t, "f1", expect[wire.Ref](t, session).Key)
 }
@@ -504,7 +562,7 @@ func TestAnUndecodableFrameIsReportedAndEndsTheConnection(t *testing.T) {
 		c.wait()
 	})
 
-	session, _ := startSession(t, streamURI, Params{})
+	session, _ := startSession(t, streamURI, Params{}, nil)
 	expect[Connected](t, session)
 
 	report := <-reports
@@ -530,7 +588,7 @@ func TestATextFrameAfterTheHandshakeEndsTheConnection(t *testing.T) {
 		c.wait()
 	})
 
-	session, _ := startSession(t, streamURI, Params{})
+	session, _ := startSession(t, streamURI, Params{}, nil)
 	expect[Connected](t, session)
 	assert.Error(t, expect[Disconnected](t, session).Err)
 }
@@ -550,7 +608,7 @@ func TestARefusedHandshakeReportsWhyWithoutConnecting(t *testing.T) {
 		c.wait()
 	})
 
-	session, _ := startSession(t, streamURI, Params{})
+	session, _ := startSession(t, streamURI, Params{}, nil)
 	require.Equal(t, 1, <-accepted)
 
 	failure := expect[Disconnected](t, session)
@@ -575,7 +633,7 @@ func TestAGoodbyeReachesTheConsumer(t *testing.T) {
 		c.wait()
 	})
 
-	session, _ := startSession(t, streamURI, Params{})
+	session, _ := startSession(t, streamURI, Params{}, nil)
 	expect[Connected](t, session)
 	assert.Equal(t, wire.GoodbyeRootRevoked, expect[wire.Goodbye](t, session).Code)
 	assert.Error(t, expect[Disconnected](t, session).Err)
@@ -584,7 +642,6 @@ func TestAGoodbyeReachesTheConsumer(t *testing.T) {
 func TestApplyGoodbyeRecordsAdviceAndTheFailureClass(t *testing.T) {
 	session, err := New(Params{
 		StreamURI: mustParse(t, "http://127.0.0.1:1"),
-		Hello:     func() (string, []wire.HelloScope) { return "sdk-env", nil },
 		Logger:    slog.New(slog.DiscardHandler),
 	})
 	require.NoError(t, err)
@@ -619,7 +676,7 @@ func TestRegisterAndDeregisterSendTheirFrames(t *testing.T) {
 		c.wait()
 	})
 
-	session, ctx := startSession(t, streamURI, Params{})
+	session, ctx := startSession(t, streamURI, Params{}, nil)
 	expect[Connected](t, session)
 
 	require.NoError(t, session.Register(ctx, "sdk-viewB"))
@@ -639,7 +696,6 @@ func TestRegisterAndDeregisterSendTheirFrames(t *testing.T) {
 func TestSendingWhileDisconnectedReportsItPlainly(t *testing.T) {
 	session, err := New(Params{
 		StreamURI: mustParse(t, "http://127.0.0.1:1"),
-		Hello:     func() (string, []wire.HelloScope) { return "sdk-env", nil },
 		Logger:    slog.New(slog.DiscardHandler),
 	})
 	require.NoError(t, err)
@@ -662,7 +718,7 @@ func TestAMismatchedProtocolVersionIsNotAnEstablishedSession(t *testing.T) {
 		c.wait()
 	})
 
-	session, _ := startSession(t, streamURI, Params{})
+	session, _ := startSession(t, streamURI, Params{}, nil)
 	failure := expect[Disconnected](t, session)
 	assert.ErrorContains(t, failure.Err, "protocol version 2")
 }
@@ -680,10 +736,7 @@ func TestRunClosesTheChannelWhenTheContextEnds(t *testing.T) {
 
 	session, err := New(Params{
 		StreamURI: streamURI,
-		Hello: func() (string, []wire.HelloScope) {
-			return "sdk-env", []wire.HelloScope{{Key: "sdk-env"}}
-		},
-		Logger: slog.New(slog.DiscardHandler),
+		Logger:    slog.New(slog.DiscardHandler),
 	})
 	require.NoError(t, err)
 
@@ -694,7 +747,21 @@ func TestRunClosesTheChannelWhenTheContextEnds(t *testing.T) {
 		close(stopped)
 	}()
 
-	expect[Connected](t, session)
+	// Nothing else answers this session's hello requests, so the test reads them itself.
+	next := func() any {
+		select {
+		case msg := <-session.Messages():
+			return msg
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for a message")
+			return nil
+		}
+	}
+	request, ok := next().(HelloRequest)
+	require.True(t, ok, "an attempt starts with a hello request")
+	request.Answer(defaultHello())
+	_, ok = next().(Connected)
+	require.True(t, ok)
 	cancel()
 
 	select {

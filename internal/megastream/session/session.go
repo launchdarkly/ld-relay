@@ -45,21 +45,32 @@ const (
 // whole desired set, so a registration that could not be sent now is made at reconnect.
 var ErrNotConnected = errors.New("megastream: not connected")
 
-// HelloProvider supplies the contents of a handshake. The session calls it immediately
-// before every connection attempt, so a reconnect presents the caller's current desired set
-// with the most recently recorded selectors.
+// HelloRequest asks the consumer for the contents of the next handshake. The session emits one
+// on its message channel before every connection attempt and dials only once it is answered.
+//
+// The request travels in order with the messages, so the consumer answers it after it has
+// applied everything from the previous connection, including that attempt's Disconnected. The
+// consumer therefore builds the hello on the same goroutine that applies every other message,
+// and it can record what the hello presents without racing the old connection's tail.
 //
 // Root is the environment-wide server-side credential that authorizes the session. It
 // contributes no content unless the same value also appears among the scopes.
-type HelloProvider func() (root string, scopes []wire.HelloScope)
+type HelloRequest struct {
+	// Answer supplies the root and the scopes to present. The consumer calls it once. A
+	// second call has no effect.
+	Answer func(root string, scopes []wire.HelloScope)
+}
+
+// helloAnswer is what the consumer supplied for one HelloRequest.
+type helloAnswer struct {
+	root   string
+	scopes []wire.HelloScope
+}
 
 // Params configures a Session.
 type Params struct {
 	// StreamURI is the configured LaunchDarkly streaming base URI.
 	StreamURI *url.URL
-
-	// Hello supplies the root credential and the scopes to register.
-	Hello HelloProvider
 
 	// Capabilities the relay offers. MessagePack is implicitly required and may be omitted.
 	Capabilities []string
@@ -82,12 +93,6 @@ type Params struct {
 // Connected reports a completed handshake and carries the negotiated session parameters.
 type Connected struct {
 	Welcome wire.Welcome
-
-	// Presented lists the scope credentials the handshake named. It travels with the
-	// message, because the session asks for the hello on its own goroutine, before the
-	// consumer has read the previous attempt's Disconnected. A consumer that recorded the
-	// presentation when it built the hello would then see that Disconnected undo it.
-	Presented []string
 }
 
 // Disconnected reports that a connection attempt ended, and Err says why.
@@ -128,9 +133,6 @@ func New(params Params) (*Session, error) {
 	if params.StreamURI == nil {
 		return nil, errors.New("megastream: no streaming URI configured")
 	}
-	if params.Hello == nil {
-		return nil, errors.New("megastream: no hello provider configured")
-	}
 	streamURL, err := websocketURL(params.StreamURI)
 	if err != nil {
 		return nil, err
@@ -147,9 +149,11 @@ func New(params Params) (*Session, error) {
 	}, nil
 }
 
-// Messages is the session's ordered output. Each value is a Connected, a Disconnected, or
-// one of the message types in the wire package. Every connection attempt ends with a
-// Disconnected, whether or not it got as far as Connected.
+// Messages is the session's ordered output. Each value is a HelloRequest, a Connected, a
+// Disconnected, or one of the message types in the wire package. Every connection attempt
+// starts with a HelloRequest and ends with a Disconnected, whether or not it got as far as
+// Connected. The consumer must answer each HelloRequest, because the session does not dial
+// until it does.
 //
 // Heartbeats do not appear: the session answers them itself. Everything else the server
 // sends does, including a goodbye, because a close can carry news the caller needs, such as
@@ -200,6 +204,10 @@ func (s *Session) connectAndServe(ctx context.Context, policy *reconnectPolicy) 
 		}
 	}()
 
+	hello, err := s.requestHello(ctx)
+	if err != nil {
+		return err
+	}
 	socket, err := s.dial(ctx, policy)
 	if err != nil {
 		return err
@@ -211,7 +219,7 @@ func (s *Session) connectAndServe(ctx context.Context, policy *reconnectPolicy) 
 		_ = socket.CloseNow()
 	}()
 
-	welcome, presented, err := s.handshake(ctx, socket, policy)
+	welcome, err := s.handshake(ctx, socket, policy, hello)
 	if err != nil {
 		return err
 	}
@@ -232,7 +240,7 @@ func (s *Session) connectAndServe(ctx context.Context, policy *reconnectPolicy) 
 		"heartbeatIntervalMs", welcome.HeartbeatIntervalMs,
 		"maxScopes", welcome.MaxScopes)
 
-	if !s.emit(ctx, Connected{Welcome: welcome, Presented: presented}) {
+	if !s.emit(ctx, Connected{Welcome: welcome}) {
 		return ctx.Err()
 	}
 	return s.serve(ctx, conn, welcome, policy)
@@ -288,31 +296,52 @@ func (s *Session) serve(
 	}
 }
 
-// handshake sends the hello and waits for the server's answer. On success it also returns
-// the scope credentials the hello named.
+// requestHello asks the consumer for the next handshake and waits for the answer. It refuses
+// a hello that could serve nothing, before any connection is made.
+func (s *Session) requestHello(ctx context.Context) (helloAnswer, error) {
+	answers := make(chan helloAnswer, 1)
+	request := HelloRequest{Answer: func(root string, scopes []wire.HelloScope) {
+		select {
+		case answers <- helloAnswer{root: root, scopes: scopes}:
+		default:
+		}
+	}}
+	if !s.emit(ctx, request) {
+		return helloAnswer{}, ctx.Err()
+	}
+	var answer helloAnswer
+	select {
+	case answer = <-answers:
+	case <-ctx.Done():
+		return helloAnswer{}, ctx.Err()
+	}
+	if answer.root == "" {
+		return helloAnswer{}, errors.New(
+			"megastream: no root credential configured for this environment")
+	}
+	if len(answer.scopes) == 0 {
+		return helloAnswer{}, errors.New(
+			"megastream: no scopes to register; the root credential alone serves nothing")
+	}
+	return answer, nil
+}
+
+// handshake sends the hello and waits for the server's answer.
 func (s *Session) handshake(
 	ctx context.Context,
 	socket *websocket.Conn,
 	policy *reconnectPolicy,
-) (wire.Welcome, []string, error) {
-	root, scopes := s.params.Hello()
-	if root == "" {
-		return wire.Welcome{}, nil, errors.New(
-			"megastream: no root credential configured for this environment")
-	}
-	if len(scopes) == 0 {
-		return wire.Welcome{}, nil, errors.New(
-			"megastream: no scopes to register; the root credential alone serves nothing")
-	}
+	hello helloAnswer,
+) (wire.Welcome, error) {
 	frame, err := wire.EncodeHello(wire.Hello{
 		RelayVersion: s.params.RelayVersion,
 		Capabilities: s.params.Capabilities,
-		Root:         root,
-		Scopes:       scopes,
+		Root:         hello.root,
+		Scopes:       hello.scopes,
 		InstanceID:   s.params.InstanceID,
 	})
 	if err != nil {
-		return wire.Welcome{}, nil, err
+		return wire.Welcome{}, err
 	}
 
 	writeCtx, cancelWrite := context.WithTimeout(ctx, handshakeTimeout)
@@ -320,38 +349,34 @@ func (s *Session) handshake(
 	// The handshake is JSON in a text frame so that either side can read the other's
 	// rejection whatever binary format the session goes on to negotiate.
 	if err := socket.Write(writeCtx, websocket.MessageText, frame); err != nil {
-		return wire.Welcome{}, nil, fmt.Errorf("megastream: cannot send hello: %w", err)
+		return wire.Welcome{}, fmt.Errorf("megastream: cannot send hello: %w", err)
 	}
 
 	reply, err := readFrame(ctx, socket, websocket.MessageText, handshakeTimeout)
 	if err != nil {
-		return wire.Welcome{}, nil, err
+		return wire.Welcome{}, err
 	}
 	answer, err := wire.DecodeHandshake(reply)
 	if err != nil {
-		return wire.Welcome{}, nil, err
+		return wire.Welcome{}, err
 	}
 	switch typed := answer.(type) {
 	case wire.Welcome:
 		if typed.Version != wire.ProtocolVersion {
-			return wire.Welcome{}, nil, fmt.Errorf(
+			return wire.Welcome{}, fmt.Errorf(
 				"megastream: server speaks protocol version %d, this relay speaks %d",
 				typed.Version, wire.ProtocolVersion)
 		}
-		presented := make([]string, len(scopes))
-		for i, entry := range scopes {
-			presented[i] = entry.Key
-		}
-		return typed, presented, nil
+		return typed, nil
 	case wire.Goodbye:
 		s.applyGoodbye(typed, policy)
-		return wire.Welcome{}, nil, fmt.Errorf("megastream: handshake refused: %s (%s)",
+		return wire.Welcome{}, fmt.Errorf("megastream: handshake refused: %s (%s)",
 			typed.Reason, typed.Code)
 	case wire.ErrorMessage:
-		return wire.Welcome{}, nil, fmt.Errorf("megastream: handshake failed: %s (%s)",
+		return wire.Welcome{}, fmt.Errorf("megastream: handshake failed: %s (%s)",
 			typed.Message, typed.Code)
 	default:
-		return wire.Welcome{}, nil, fmt.Errorf("megastream: unexpected handshake reply %T", answer)
+		return wire.Welcome{}, fmt.Errorf("megastream: unexpected handshake reply %T", answer)
 	}
 }
 
@@ -368,6 +393,11 @@ func (s *Session) applyGoodbye(goodbye wire.Goodbye, policy *reconnectPolicy) {
 }
 
 // Register asks the server to register one more credential as a scope.
+//
+// Call Register and Deregister from the goroutine that answers each HelloRequest. The session
+// cannot open a new connection until that goroutine answers, so a send it planned for one
+// connection goes to that connection or fails with ErrNotConnected. It never reaches the next
+// connection.
 func (s *Session) Register(ctx context.Context, key string) error {
 	conn := s.current.Load()
 	if conn == nil {

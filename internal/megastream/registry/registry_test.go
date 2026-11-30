@@ -95,16 +95,24 @@ func (f *fixture) reconcile() []sent {
 	return f.sender.take()
 }
 
-// connect runs a handshake: the session asks for the hello, then reports the connection
-// that presented it.
+// hello delivers the session's request for a handshake and returns the registry's answer.
+func (f *fixture) hello() (string, []wire.HelloScope) {
+	f.t.Helper()
+	var root string
+	var scopes []wire.HelloScope
+	answered := false
+	f.deliver(session.HelloRequest{Answer: func(r string, s []wire.HelloScope) {
+		root, scopes, answered = r, s, true
+	}})
+	require.True(f.t, answered, "the registry did not answer the hello request")
+	return root, scopes
+}
+
+// connect runs a handshake: the session asks for the hello, then reports the connection.
 func (f *fixture) connect(welcome wire.Welcome) []wire.HelloScope {
 	f.t.Helper()
-	_, scopes := f.registry.Hello()
-	presented := make([]string, len(scopes))
-	for i, entry := range scopes {
-		presented[i] = entry.Key
-	}
-	f.deliver(session.Connected{Welcome: welcome, Presented: presented})
+	_, scopes := f.hello()
+	f.deliver(session.Connected{Welcome: welcome})
 	return scopes
 }
 
@@ -189,7 +197,7 @@ func TestHelloPresentsEveryWantedCredentialWithItsSelector(t *testing.T) {
 	f.hydrate("sdk-viewA", "sel-1")
 	f.deliver(session.Disconnected{})
 
-	root, scopes := f.registry.Hello()
+	root, scopes := f.hello()
 	assert.Equal(t, "sdk-env", root)
 	assert.Equal(t, []wire.HelloScope{
 		{Key: "sdk-viewA", State: "sel-1"},
@@ -197,25 +205,19 @@ func TestHelloPresentsEveryWantedCredentialWithItsSelector(t *testing.T) {
 	}, scopes, "a credential already served comes first")
 }
 
-// The session asks for the hello before the consumer has read the previous attempt's
-// Disconnected. The presentation therefore takes effect at Connected, and a late
-// Disconnected cannot undo it.
-func TestAPresentationTakesEffectAtConnected(t *testing.T) {
+// Answering a hello presents what it names. An attempt that fails before it connects takes
+// the presentation back, so the next attempt presents the credential again.
+func TestAHelloPresentsWhatItNamesUntilItsAttemptFails(t *testing.T) {
 	f := newFixture(t)
 	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
-	f.connect(wire.Welcome{})
-	f.hydrate("sdk-viewA", "sel-1")
 
-	// The connection drops and the session redials before the consumer catches up.
-	_, scopes := f.registry.Hello()
-	require.Len(t, scopes, 1)
-	assert.Equal(t, Synced, f.state("sdk-viewA"), "building a hello changes nothing")
-
+	f.hello()
+	assert.Equal(t, Presented, f.state("sdk-viewA"))
 	f.deliver(session.Disconnected{})
 	assert.Equal(t, Unregistered, f.state("sdk-viewA"))
-	f.deliver(session.Connected{Presented: []string{"sdk-viewA"}})
-	assert.Equal(t, Presented, f.state("sdk-viewA"))
 
+	f.connect(wire.Welcome{})
+	assert.Equal(t, Presented, f.state("sdk-viewA"))
 	assert.Empty(t, f.reconcile(), "a presented credential is not registered a second time")
 }
 
@@ -500,8 +502,9 @@ func TestHelloHonorsTheAdvertisedScopeBound(t *testing.T) {
 	f.deliver(session.Disconnected{})
 
 	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b", "sdk-c"))
-	_, scopes := f.registry.Hello()
+	_, scopes := f.hello()
 	assert.Equal(t, []wire.HelloScope{{Key: "sdk-c", State: "sel-1"}, {Key: "sdk-a"}}, scopes)
+	assert.Equal(t, Unregistered, f.state("sdk-b"), "a credential the bound leaves out is not presented")
 }
 
 // A registration on the live session respects the bound too. A withdrawal frees its slot in
@@ -533,14 +536,14 @@ func TestACredentialDroppedBeforeItsConnectionIsAppliedIsWithdrawn(t *testing.T)
 	f.hydrate("sdk-viewA", "sel-1")
 	f.deliver(session.Disconnected{})
 
-	_, scopes := f.registry.Hello()
+	_, scopes := f.hello()
 	require.Equal(t, []wire.HelloScope{{Key: "sdk-viewA", State: "sel-1"}}, scopes)
 
 	f.registry.SetDesired("sdk-env", nil)
 	assert.Empty(t, f.reconcile(), "nothing is on the wire before the connection is applied")
 	assert.True(t, f.known("sdk-viewA"), "the hello named it")
 
-	f.deliver(session.Connected{Welcome: wire.Welcome{}, Presented: []string{"sdk-viewA"}})
+	f.deliver(session.Connected{Welcome: wire.Welcome{}})
 	assert.Equal(t, Presented, f.state("sdk-viewA"))
 	_, servable := f.registry.Servable("sdk-viewA")
 	assert.False(t, servable)
@@ -556,17 +559,17 @@ func TestACredentialDroppedBeforeItsConnectionIsAppliedIsWithdrawn(t *testing.T)
 	assert.NotContains(t, f.objects.Scopes(), "sdk-viewA")
 }
 
-// A credential that a hello named is forgotten once a connection that did not present it is
-// applied.
-func TestACredentialAHelloNamedIsForgottenWhenTheConnectionOmitsIt(t *testing.T) {
+// A credential that a hello named, and that configuration then dropped, is forgotten once the
+// attempt fails, because nothing holds it any more.
+func TestADroppedCredentialIsForgottenWhenTheAttemptThatNamedItFails(t *testing.T) {
 	f := newFixture(t)
 	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
-	f.registry.Hello()
+	f.hello()
 	f.registry.SetDesired("sdk-env", nil)
 	assert.Empty(t, f.reconcile())
-	assert.True(t, f.known("sdk-viewA"))
+	assert.True(t, f.known("sdk-viewA"), "the attempt may still connect")
 
-	f.connect(wire.Welcome{})
+	f.deliver(session.Disconnected{})
 	assert.Empty(t, f.reconcile())
 	assert.False(t, f.known("sdk-viewA"))
 }
@@ -609,4 +612,108 @@ func TestACredentialWantedAgainDuringItsWithdrawalIsRegisteredAgain(t *testing.T
 	assert.False(t, servable, "the withdrawn data is gone")
 
 	assert.Equal(t, added("sdk-viewA"), f.reconcile())
+}
+
+// Between a hello and its connection, the registry sends nothing. A registration would have
+// no connection to go to, and a withdrawal would race the answer to the hello.
+func TestNothingIsSentBetweenAHelloAndItsConnection(t *testing.T) {
+	f := newFixture(t)
+	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.connect(wire.Welcome{})
+	f.hydrate("sdk-viewA", "sel-1")
+	f.deliver(session.Disconnected{})
+
+	_, scopes := f.hello()
+	require.Equal(t, []wire.HelloScope{{Key: "sdk-viewA", State: "sel-1"}}, scopes)
+	f.registry.SetDesired("sdk-env", want("sdk-viewB"))
+	assert.Empty(t, f.reconcile(), "the new connection is not applied")
+	assert.True(t, f.known("sdk-viewA"), "the hello named it")
+
+	f.deliver(session.Connected{Welcome: wire.Welcome{}})
+	unfiltered := true
+	f.deliver(wire.ServerIntent{
+		T: wire.TypeServerIntent, Scope: "sdk-viewA",
+		IntentCode: wire.IntentTransferChanges, Unfiltered: &unfiltered,
+	})
+	assert.Equal(t, append(removed("sdk-viewA"), added("sdk-viewB")...), f.reconcile())
+	assert.False(t, f.known("sdk-viewA"))
+}
+
+// The hello request arrives after everything the old connection said, so a refusal or a
+// rejection there decides what the next hello offers. A selector the error discarded is not
+// offered, and the server answers with a full transfer that the store accepts.
+func TestTheNextHelloReflectsTheOldConnectionsLastErrors(t *testing.T) {
+	for _, code := range []string{wire.ErrorVerificationUnavailable, wire.ErrorScopeRevoked} {
+		t.Run(code, func(t *testing.T) {
+			f := newFixture(t)
+			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.connect(wire.Welcome{})
+			f.hydrate("sdk-viewA", "sel-1")
+
+			f.deliver(scopeError("sdk-viewA", code), session.Disconnected{})
+			_, scopes := f.hello()
+			assert.Equal(t, []wire.HelloScope{{Key: "sdk-viewA"}}, scopes,
+				"the discarded selector is not offered")
+
+			f.deliver(session.Connected{Welcome: wire.Welcome{}})
+			f.hydrate("sdk-viewA", "sel-2")
+			_, servable := f.registry.Servable("sdk-viewA")
+			assert.True(t, servable)
+		})
+	}
+}
+
+// A connection can end while Reconcile sends on it. The session opens no new connection until
+// this goroutine answers the next hello request, so the send fails rather than reaching the
+// next connection, and the next hello presents the credential instead.
+func TestARegistrationInterruptedByADisconnectIsPresentedByTheNextHello(t *testing.T) {
+	f := newFixture(t)
+	f.registry.SetDesired("sdk-env", want("sdk-a"))
+	f.connect(wire.Welcome{MaxScopes: 2})
+	f.hydrate("sdk-a", "sel-a")
+
+	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b", "sdk-c"))
+	f.sender.err = session.ErrNotConnected
+	assert.Equal(t, added("sdk-b"), f.reconcile())
+	f.sender.err = nil
+	assert.Equal(t, Unregistered, f.state("sdk-b"))
+
+	f.deliver(session.Disconnected{})
+	_, scopes := f.hello()
+	assert.Equal(t, []wire.HelloScope{{Key: "sdk-a", State: "sel-a"}, {Key: "sdk-b"}}, scopes,
+		"the next hello fills the bound")
+	f.deliver(session.Connected{Welcome: wire.Welcome{MaxScopes: 2}})
+	assert.Empty(t, f.reconcile(), "the bound is full, so nothing more is registered")
+	assert.Equal(t, Unregistered, f.state("sdk-c"))
+}
+
+// A withdrawal that a disconnect interrupts is not on the wire, so the record stays. When
+// configuration wants the credential again before the next hello, that hello resumes it from
+// its selector.
+func TestAWithdrawalInterruptedByADisconnectLeavesTheCredentialToTheNextHello(t *testing.T) {
+	f := newFixture(t)
+	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.connect(wire.Welcome{})
+	f.hydrate("sdk-viewA", "sel-1")
+
+	f.registry.SetDesired("sdk-env", nil)
+	f.sender.err = session.ErrNotConnected
+	assert.Equal(t, removed("sdk-viewA"), f.reconcile())
+	f.sender.err = nil
+	assert.True(t, f.known("sdk-viewA"), "the withdrawal is not on the wire")
+
+	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.deliver(session.Disconnected{})
+	_, scopes := f.hello()
+	assert.Equal(t, []wire.HelloScope{{Key: "sdk-viewA", State: "sel-1"}}, scopes)
+
+	f.deliver(session.Connected{Welcome: wire.Welcome{}})
+	unfiltered := true
+	f.deliver(wire.ServerIntent{
+		T: wire.TypeServerIntent, Scope: "sdk-viewA",
+		IntentCode: wire.IntentTransferChanges, Unfiltered: &unfiltered,
+	}, cursor("sdk-viewA", "sel-2"))
+	_, servable := f.registry.Servable("sdk-viewA")
+	assert.True(t, servable)
+	assert.Empty(t, f.reconcile())
 }

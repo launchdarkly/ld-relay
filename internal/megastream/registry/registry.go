@@ -56,7 +56,9 @@ func WithRetryOptions(options ...retry.Option) Option {
 // and drives the store's scope lifecycle.
 //
 // Apply and Reconcile must be called from one goroutine, the one that consumes the session's
-// messages. The other methods are safe to call from any goroutine.
+// messages. That goroutine answers each hello request, so the session cannot open a new
+// connection while Reconcile is sending on the old one. The other methods are safe to call
+// from any goroutine.
 type Registry struct {
 	logger       *slog.Logger
 	store        *store.Store
@@ -75,10 +77,6 @@ type Registry struct {
 	maxScopes int
 	// connected records whether the session has an established connection.
 	connected bool
-	// hello holds the credentials the latest hello named, until the connection that
-	// presented it is applied. The server may hold any of them by then, together with the
-	// selector that the hello offered for it.
-	hello map[string]struct{}
 }
 
 // New builds a registry over a store.
@@ -131,20 +129,17 @@ func (r *Registry) SetDesired(root string, wanted []Desired) {
 	}
 }
 
-// Hello assembles a handshake. The session calls it before every connection attempt, so a
-// reconnect presents whatever is currently wanted, with the latest selectors the store may
-// offer. It has the session.HelloProvider signature.
+// helloLocked assembles a handshake and records it as presented. It answers the session's
+// request before every connection attempt, so a reconnect presents whatever is currently
+// wanted, with the latest selectors the store may offer. The caller holds the lock.
 //
 // Every wanted credential the scope bound allows is presented, including one that was
 // rejected or refused. A reconnect is the natural point to try it again.
 //
-// The session calls Hello on its own goroutine, and the presentation takes effect when the
-// Connected that names it is applied, in order with the messages. Until then, Hello only
-// keeps every credential it named from being forgotten.
-func (r *Registry) Hello() (string, []wire.HelloScope) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
+// The request arrives after the previous attempt's Disconnected, so every credential is off
+// the wire here. The attempt's own Disconnected takes the presentation back if the handshake
+// fails.
+func (r *Registry) helloLocked() (string, []wire.HelloScope) {
 	now := r.now()
 	var wanted []string
 	for key, sc := range r.scopes {
@@ -159,9 +154,8 @@ func (r *Registry) Hello() (string, []wire.HelloScope) {
 			"maxScopes", r.maxScopes, "unregistered", left)
 	}
 	scopes := make([]wire.HelloScope, 0, len(keys))
-	r.hello = make(map[string]struct{}, len(keys))
 	for _, key := range keys {
-		r.hello[key] = struct{}{}
+		r.scopes[key].state = Presented
 		entry := wire.HelloScope{Key: key}
 		// The store withholds a selector it cannot stand behind, so the server answers a
 		// withheld one with a full transfer.
@@ -206,6 +200,8 @@ func (r *Registry) Apply(msg any) {
 	defer r.mu.Unlock()
 
 	switch typed := msg.(type) {
+	case session.HelloRequest:
+		typed.Answer(r.helloLocked())
 	case session.Connected:
 		r.onConnectedLocked(typed)
 	case session.Disconnected:
@@ -225,12 +221,6 @@ func (r *Registry) onConnectedLocked(connected session.Connected) {
 	r.connected = true
 	if connected.Welcome.MaxScopes > 0 {
 		r.maxScopes = connected.Welcome.MaxScopes
-	}
-	r.hello = nil
-	for _, key := range connected.Presented {
-		if sc := r.scopes[key]; sc != nil {
-			sc.state = Presented
-		}
 	}
 }
 
@@ -398,6 +388,8 @@ func (r *Registry) plan() []action {
 		case Presented:
 			// The server has not answered yet. A withdrawal now would race the answer, so
 			// the credential waits for its intent or its error. Until then it holds a slot.
+			// This covers a hello whose connection is not applied yet, too: the server may
+			// resume the credential from the selector the hello offered.
 			// A credential that is hydrating or synced holds one too, but its withdrawal is
 			// sent before any registration in this call.
 			occupied++
@@ -406,13 +398,6 @@ func (r *Registry) plan() []action {
 				actions = append(actions, action{key: key, previous: sc.state})
 			}
 		default:
-			if _, named := r.hello[key]; named {
-				// The connection may present it with its selector. Forgetting it now would
-				// leave the server holding a registration that is never withdrawn, and
-				// would discard the store state that the server's resume applies to.
-				// Connected marks it presented, and it is withdrawn after the answer.
-				continue
-			}
 			r.forgetLocked(key)
 		}
 	}
@@ -448,9 +433,9 @@ func (r *Registry) settle(act action, err error) {
 			r.logger.Debug("could not reconcile a MegaStream scope",
 				"scope", masked(act.key), "error", err)
 		}
-		// Restore the state only when no message has changed it since the plan. A
-		// disconnect, for one, has already taken the credential off the wire.
-		if act.register && sc.state == Presented {
+		// The registration is not on the wire, so the credential goes back to the state
+		// it had. Nothing else ran on this goroutine since the plan claimed it.
+		if act.register {
 			sc.state = act.previous
 		}
 		return
