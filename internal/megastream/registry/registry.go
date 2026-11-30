@@ -55,9 +55,9 @@ func WithRetryOptions(options ...retry.Option) Option {
 // Registry reconciles the credentials configuration wants against what the server has said,
 // and drives the store's scope lifecycle.
 //
-// Apply and Reconcile must be called from one goroutine, the one that consumes the session's
-// messages. That goroutine answers each hello request, so the session cannot open a new
-// connection while Reconcile is sending on the old one. The other methods are safe to call
+// Admits, Apply and Reconcile must be called from one goroutine, the one that consumes the
+// session's messages. That goroutine answers each hello request, so the session cannot open a
+// new connection while Reconcile is sending on the old one. The other methods are safe to call
 // from any goroutine.
 type Registry struct {
 	logger       *slog.Logger
@@ -189,6 +189,69 @@ func (r *Registry) boundLocked(candidates []string, occupied int) []string {
 		candidates = candidates[:room]
 	}
 	return candidates
+}
+
+// Admits reports whether the owner may apply a message at all. The owner calls it before it
+// passes the message to the store or to Apply, so that traffic for a credential the relay
+// did not ask for never builds state anywhere.
+//
+// A message that names no scope is always admitted. A scope-tagged message is admitted by
+// where its credential stands on this connection:
+//
+//   - Hydrating or synced: everything. The server holds the scope.
+//   - Presented, awaiting its answer: only server-intent and error, which are the two
+//     possible answers.
+//   - Refused: only error. The server already answered that it does not hold the scope, so
+//     an intent can only be stale, and a destroying error still has to discard the retained
+//     membership.
+//   - Anything else, or a credential the registry does not know: nothing.
+//
+// The rule drops what arrives for an earlier registration of the same credential after a
+// scope-remove, and anything a faulty server sends for a credential that was never presented.
+func (r *Registry) Admits(msg any) bool {
+	scope, answer := scopeOf(msg)
+	if scope == "" {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	sc := r.scopes[scope]
+	if sc == nil {
+		return false
+	}
+	switch sc.state {
+	case Hydrating, Synced:
+		return true
+	case Presented:
+		return answer
+	case Refused:
+		_, isError := msg.(wire.ErrorMessage)
+		return isError
+	default:
+		return false
+	}
+}
+
+// scopeOf returns the scope a message is tagged with, or "" for one that names no scope. It
+// also reports whether the message is one of the two answers to a presentation.
+func scopeOf(msg any) (scope string, answer bool) {
+	switch typed := msg.(type) {
+	case wire.ServerIntent:
+		return typed.Scope, true
+	case wire.ErrorMessage:
+		return typed.Scope, true
+	case wire.Ref:
+		return typed.Scope, false
+	case wire.RefDelete:
+		return typed.Scope, false
+	case wire.RefBatch:
+		return typed.Scope, false
+	case wire.PayloadTransferred:
+		return typed.Scope, false
+	default:
+		return "", false
+	}
 }
 
 // Apply consumes one value from the session's output stream.

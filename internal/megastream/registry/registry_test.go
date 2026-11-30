@@ -80,11 +80,14 @@ func newFixture(t *testing.T) *fixture {
 	return f
 }
 
-// deliver applies messages the way the registry's owner does: the store first, then the
-// registry.
+// deliver applies messages the way the registry's owner does: it drops what the registry does
+// not admit, then applies the rest to the store first and the registry second.
 func (f *fixture) deliver(msgs ...any) {
 	f.t.Helper()
 	for i, msg := range msgs {
+		if !f.registry.Admits(msg) {
+			continue
+		}
 		require.NoError(f.t, f.objects.Apply(msg), "message %d (%T)", i, msg)
 		f.registry.Apply(msg)
 	}
@@ -716,4 +719,116 @@ func TestAWithdrawalInterruptedByADisconnectLeavesTheCredentialToTheNextHello(t 
 	_, servable := f.registry.Servable("sdk-viewA")
 	assert.True(t, servable)
 	assert.Empty(t, f.reconcile())
+}
+
+// Traffic for a credential is admitted by where the credential stands. A held scope takes
+// everything, a presentation awaiting its answer takes only the two possible answers, a
+// refused credential takes only an error, and anything else takes nothing.
+func TestOnlyTrafficForAPresentedCredentialIsAdmitted(t *testing.T) {
+	unfiltered := true
+	messages := map[string]func(scope string) any{
+		"server-intent": func(scope string) any {
+			return wire.ServerIntent{T: wire.TypeServerIntent, Scope: scope, IntentCode: wire.IntentTransferFull, Unfiltered: &unfiltered}
+		},
+		"error": func(scope string) any { return scopeError(scope, wire.ErrorInvalidKey) },
+		"ref": func(scope string) any {
+			return wire.Ref{T: wire.TypeRef, Scope: scope, Kind: store.KindFlag, Key: "f1"}
+		},
+		"ref-delete": func(scope string) any {
+			return wire.RefDelete{T: wire.TypeRefDelete, Scope: scope, Kind: store.KindFlag, Key: "f1"}
+		},
+		"ref-batch":           func(scope string) any { return wire.RefBatch{T: wire.TypeRefBatch, Scope: scope} },
+		"payload-transferred": func(scope string) any { return cursor(scope, "sel-9") },
+	}
+	cases := []struct {
+		name   string
+		setup  func(f *fixture)
+		admits []string
+	}{
+		{"never presented", func(f *fixture) {
+			f.registry.SetDesired("sdk-env", want("sdk-env"))
+			f.connect(wire.Welcome{})
+		}, nil},
+		{"presented, awaiting its answer", func(f *fixture) {
+			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.connect(wire.Welcome{})
+		}, []string{"server-intent", "error"}},
+		{"hydrating", func(f *fixture) {
+			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.connect(wire.Welcome{})
+			f.deliver(intent("sdk-viewA", false))
+		}, []string{"server-intent", "error", "ref", "ref-delete", "ref-batch", "payload-transferred"}},
+		{"synced", func(f *fixture) {
+			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.connect(wire.Welcome{})
+			f.hydrate("sdk-viewA", "sel-1")
+		}, []string{"server-intent", "error", "ref", "ref-delete", "ref-batch", "payload-transferred"}},
+		{"refused", func(f *fixture) {
+			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.connect(wire.Welcome{})
+			f.deliver(scopeError("sdk-viewA", wire.ErrorVerificationUnavailable))
+		}, []string{"error"}},
+		{"rejected", func(f *fixture) {
+			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.connect(wire.Welcome{})
+			f.deliver(scopeError("sdk-viewA", wire.ErrorInvalidKey))
+		}, nil},
+		{"off the wire after a disconnect", func(f *fixture) {
+			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.connect(wire.Welcome{})
+			f.hydrate("sdk-viewA", "sel-1")
+			f.deliver(session.Disconnected{})
+		}, nil},
+		{"withdrawn", func(f *fixture) {
+			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.connect(wire.Welcome{})
+			f.hydrate("sdk-viewA", "sel-1")
+			f.registry.SetDesired("sdk-env", nil)
+			require.Equal(t, removed("sdk-viewA"), f.reconcile())
+		}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			tc.setup(f)
+			for name, build := range messages {
+				want := false
+				for _, admitted := range tc.admits {
+					want = want || admitted == name
+				}
+				assert.Equal(t, want, f.registry.Admits(build("sdk-viewA")), name)
+			}
+		})
+	}
+}
+
+// Messages that name no scope are always admitted: base content, the session's own events,
+// and untagged errors.
+func TestUntaggedTrafficIsAlwaysAdmitted(t *testing.T) {
+	f := newFixture(t)
+	for _, msg := range []any{
+		wire.PutObject{T: wire.TypePutObject, Kind: store.KindFlag, Key: "f1"},
+		wire.DeleteObject{T: wire.TypeDeleteObject, Kind: store.KindFlag, Key: "f1"},
+		wire.ErrorMessage{T: wire.TypeError, Code: wire.ErrorInternal},
+		wire.Goodbye{T: wire.TypeGoodbye, Code: wire.GoodbyeDraining},
+		session.Connected{},
+		session.Disconnected{},
+		session.HelloRequest{Answer: func(string, []wire.HelloScope) {}},
+	} {
+		assert.True(t, f.registry.Admits(msg), "%T", msg)
+	}
+}
+
+// A stray hydration for a credential the relay never presented builds no store scope.
+func TestAStrayHydrationBuildsNothing(t *testing.T) {
+	f := newFixture(t)
+	f.registry.SetDesired("sdk-env", want("sdk-env"))
+	f.connect(wire.Welcome{})
+	f.hydrate("sdk-env", "sel-1")
+
+	f.deliver(intent("sdk-stray", true),
+		wire.Ref{T: wire.TypeRef, Scope: "sdk-stray", Kind: store.KindFlag, Key: "f1"},
+		cursor("sdk-stray", "sel-2"))
+	assert.NotContains(t, f.objects.Scopes(), "sdk-stray")
+	assert.False(t, f.known("sdk-stray"))
 }
