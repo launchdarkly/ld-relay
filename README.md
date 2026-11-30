@@ -23,6 +23,8 @@ To learn more about appropriate use cases for the Relay Proxy, read [Determining
 
 ## Getting started
 
+**EU and Federal environments:** Relay Proxy v9 requires Flag Delivery v2 (FDv2), which is not currently available in LaunchDarkly EU or Federal environments. Use Relay Proxy v8.x until FDv2 is available in your environment.
+
 To learn more about setting up the Relay Proxy, read [Implementing the Relay Proxy](https://docs.launchdarkly.com/home/relay-proxy/implementing).
 
 
