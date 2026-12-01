@@ -37,8 +37,8 @@ func segmentJSON(segment ldmodel.Segment) []byte {
 	return w.Bytes()
 }
 
-// storeWith returns an SDK store holding the test flag, the test segment, and a tombstone for a
-// deleted flag.
+// storeWith returns an SDK store holding the test flag, the test segment, and the entry the SDK
+// keeps for a deleted flag.
 func storeWith() *testclient.FakeStore {
 	flag, segment := testFlag, testSegment
 	return testclient.NewFakeStore([]ldstoretypes.Collection{
@@ -65,7 +65,7 @@ func TestSelectorIsDefinedOnlyWithAState(t *testing.T) {
 func TestJSONObjectParsesOnFirstUseAndKeepsTheResult(t *testing.T) {
 	raw := flagJSON(testFlag)
 	object := NewJSONObject(KindFlag, raw)
-	assert.Equal(t, raw, object.Bytes())
+	assert.Equal(t, raw, mustBytes(t, object))
 
 	first, err := object.Item()
 	require.NoError(t, err)
@@ -84,7 +84,7 @@ func TestJSONObjectOfAnUnknownKindHasNoModel(t *testing.T) {
 	model, err := object.Item()
 	assert.NoError(t, err)
 	assert.Nil(t, model)
-	assert.Equal(t, []byte(`{"key":"c"}`), object.Bytes(), "the JSON is still served")
+	assert.Equal(t, []byte(`{"key":"c"}`), mustBytes(t, object), "the JSON is still served")
 }
 
 func TestJSONObjectThatDoesNotParseReturnsAnError(t *testing.T) {
@@ -95,7 +95,7 @@ func TestJSONObjectThatDoesNotParseReturnsAnError(t *testing.T) {
 func TestModelObjectSerializesTheModel(t *testing.T) {
 	flag := testFlag
 	object := newModelObject(&flag)
-	assert.JSONEq(t, string(flagJSON(testFlag)), string(object.Bytes()))
+	assert.JSONEq(t, string(flagJSON(testFlag)), string(mustBytes(t, object)))
 	model, err := object.Item()
 	require.NoError(t, err)
 	assert.Same(t, &flag, model)
@@ -117,9 +117,9 @@ func TestItemReturnsItsModelByKind(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "segment1", parsedSegment.Key)
 
-	tombstone, err := Item{Kind: KindFlag, Key: "gone", Deleted: true}.Flag()
+	deleted, err := Item{Kind: KindFlag, Key: "gone", Deleted: true}.Flag()
 	require.NoError(t, err)
-	assert.Nil(t, tombstone)
+	assert.Nil(t, deleted)
 
 	_, err = Item{Kind: KindFlag, Key: "bad", Object: NewJSONObject(KindFlag, []byte(`[`))}.Flag()
 	assert.ErrorContains(t, err, `flag "bad"`)
@@ -157,18 +157,13 @@ func TestSDKViewSnapshotHasTheSelectorAndEveryItem(t *testing.T) {
 
 	assert.Equal(t, Selector{State: "initial-state", Version: 1}, snapshot.Selector)
 
-	require.Len(t, snapshot.Flags, 2)
-	byKey := map[string]Item{}
-	for _, item := range snapshot.Flags {
-		byKey[item.Key] = item
-	}
-	assert.Equal(t, KindFlag, byKey["flag1"].Kind)
-	assert.Equal(t, 3, byKey["flag1"].Version)
-	assert.False(t, byKey["flag1"].Deleted)
-	assert.JSONEq(t, string(flagJSON(testFlag)), string(byKey["flag1"].Object.Bytes()))
-	assert.True(t, byKey["gone"].Deleted, "a tombstone is kept")
-	assert.Equal(t, 9, byKey["gone"].Version)
-	assert.Nil(t, byKey["gone"].Object)
+	require.Len(t, snapshot.Flags, 1, "a deleted flag is not in the snapshot")
+	flag := snapshot.Flags[0]
+	assert.Equal(t, KindFlag, flag.Kind)
+	assert.Equal(t, "flag1", flag.Key)
+	assert.Equal(t, 3, flag.Version)
+	assert.False(t, flag.Deleted)
+	assert.JSONEq(t, string(flagJSON(testFlag)), string(mustBytes(t, flag.Object)))
 
 	require.Len(t, snapshot.Segments, 1)
 	assert.Equal(t, KindSegment, snapshot.Segments[0].Kind)
@@ -189,15 +184,14 @@ func TestSDKViewSnapshotKeepsAnUndefinedSelectorUndefined(t *testing.T) {
 	assert.False(t, snapshot.Selector.Defined())
 }
 
-// sdkMemoryStore is the SDK's own in-memory store. Get uses it because the way a store reports a
-// missing item is the SDK's contract, and the fake store does not follow it.
+// sdkMemoryStore is the SDK's own in-memory store, which keeps an entry for a deleted object.
 type sdkMemoryStore struct{ subsystems.DataStore }
 
 func (sdkMemoryStore) Snapshot() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
 	return nil, subsystems.NoSelector(), nil
 }
 
-func TestSDKViewGetDistinguishesMissingFromDeleted(t *testing.T) {
+func TestSDKViewGetFindsOnlyObjectsThatExist(t *testing.T) {
 	store := sharedtest.NewInMemoryStore()
 	_, err := sharedtest.UpsertFlag(store, testFlag)
 	require.NoError(t, err)
@@ -213,10 +207,9 @@ func TestSDKViewGetDistinguishesMissingFromDeleted(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "flag1", flag.Key)
 
-	item, found, err = view.Get(KindFlag, "gone")
+	_, found, err = view.Get(KindFlag, "gone")
 	require.NoError(t, err)
-	assert.True(t, found)
-	assert.True(t, item.Deleted)
+	assert.False(t, found, "a deleted flag is not in the view")
 
 	_, found, err = view.Get(KindFlag, "never")
 	require.NoError(t, err)
@@ -227,12 +220,13 @@ func TestSDKViewGetDistinguishesMissingFromDeleted(t *testing.T) {
 	assert.False(t, found, "the SDK store holds no other kinds")
 }
 
-func TestSDKViewAllReturnsOneKindWithTombstones(t *testing.T) {
+func TestSDKViewAllReturnsTheObjectsOfOneKind(t *testing.T) {
 	view := viewOf(storeWith())
 
 	flags, err := view.All(KindFlag)
 	require.NoError(t, err)
-	assert.Len(t, flags, 2)
+	require.Len(t, flags, 1, "a deleted flag is not returned")
+	assert.Equal(t, "flag1", flags[0].Key)
 
 	segments, err := view.All(KindSegment)
 	require.NoError(t, err)
@@ -302,7 +296,7 @@ func TestUpdateFromChangeSetKeepsIntentSelectorAndOrder(t *testing.T) {
 		assert.Equal(t, "flag1", put.Key)
 		assert.Equal(t, 3, put.Version)
 		assert.False(t, put.Deleted)
-		assert.Equal(t, flagJSON(testFlag), put.Object.Bytes(), "the JSON is passed through as it arrived")
+		assert.Equal(t, flagJSON(testFlag), mustBytes(t, put.Object), "the JSON is passed through unchanged")
 		flag, err := put.Flag()
 		require.NoError(t, err)
 		assert.True(t, flag.On)
@@ -330,7 +324,7 @@ func TestEvaluatorDataProviderReadsTheView(t *testing.T) {
 	require.NotNil(t, segment)
 	assert.Equal(t, 5, segment.Version)
 
-	assert.Nil(t, provider.GetFeatureFlag("gone"), "a tombstone reads as absent")
+	assert.Nil(t, provider.GetFeatureFlag("gone"), "a deleted flag reads as absent")
 	assert.Nil(t, provider.GetFeatureFlag("never"))
 	assert.Nil(t, provider.GetSegment("never"))
 }
@@ -357,4 +351,16 @@ func TestEvaluatorDataProviderTreatsBadItemsAsAbsent(t *testing.T) {
 
 	assert.Nil(t, NewEvaluatorDataProvider(viewOf(failingStore{}), slog.Default()).GetFeatureFlag("flag1"),
 		"a store error reads as absent")
+}
+
+func mustBytes(t *testing.T, object Object) []byte {
+	t.Helper()
+	raw, err := object.Bytes()
+	require.NoError(t, err)
+	return raw
+}
+
+func TestModelObjectOfAnUnknownTypeCannotBeEncoded(t *testing.T) {
+	_, err := newModelObject("not a model").Bytes()
+	assert.ErrorContains(t, err, "cannot encode")
 }

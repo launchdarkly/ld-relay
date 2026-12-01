@@ -39,8 +39,8 @@ func (s Selector) Defined() bool {
 // The serialized form and the parsed form are both shared with every other reader of the same
 // object. Callers must treat both as read-only.
 type Object interface {
-	// Bytes returns the object's JSON.
-	Bytes() []byte
+	// Bytes returns the object's JSON. It returns an error if the object cannot be encoded.
+	Bytes() ([]byte, error)
 
 	// Item returns the object as an *ldmodel.FeatureFlag or an *ldmodel.Segment. It returns nil
 	// with no error for a kind that relay does not parse. It returns an error for JSON that the
@@ -48,7 +48,7 @@ type Object interface {
 	Item() (any, error)
 }
 
-// Item is one object in a view, or the tombstone of a deleted object.
+// Item is one object in a view, or one change in an Update.
 type Item struct {
 	Kind Kind
 	Key  string
@@ -56,14 +56,15 @@ type Item struct {
 	// Version is the object's own version, which downstream stores compare.
 	Version int
 
-	// Deleted is true for a tombstone. A tombstone has no Object.
+	// Deleted is true for a change that removes the object. Only an Update contains such
+	// changes. A deleted item has no Object.
 	Deleted bool
 
 	Object Object
 }
 
-// Flag returns the item's parsed flag. It returns nil for a tombstone or for an item that is not
-// a flag.
+// Flag returns the item's parsed flag. It returns nil for a deleted item or for an item that is
+// not a flag.
 func (i Item) Flag() (*ldmodel.FeatureFlag, error) {
 	model, err := i.model()
 	if err != nil {
@@ -73,8 +74,8 @@ func (i Item) Flag() (*ldmodel.FeatureFlag, error) {
 	return flag, nil
 }
 
-// Segment returns the item's parsed segment. It returns nil for a tombstone or for an item that
-// is not a segment.
+// Segment returns the item's parsed segment. It returns nil for a deleted item or for an item
+// that is not a segment.
 func (i Item) Segment() (*ldmodel.Segment, error) {
 	model, err := i.model()
 	if err != nil {
@@ -95,10 +96,7 @@ func (i Item) model() (any, error) {
 	return model, nil
 }
 
-// Snapshot is a whole view at one time.
-//
-// Flags and Segments include tombstones. Most callers skip them. Some callers, such as an ETag
-// over every item, need them.
+// Snapshot is a whole view at one time. It contains only the objects that exist.
 type Snapshot struct {
 	Selector Selector
 	Flags    []Item
@@ -116,10 +114,8 @@ const (
 	IntentChanges
 )
 
-// Update is a set of changes to a view, in order.
-//
-// A consumer can receive a change that a snapshot already contains. Thus, a consumer must apply
-// changes by version, so that an old or repeated change has no effect.
+// Update is a set of changes to a view, in order. It is complete: a source sends an update only
+// after it has received all of it. A consumer applies an update as it is given.
 type Update struct {
 	Intent   Intent
 	Selector Selector
@@ -137,10 +133,9 @@ type View interface {
 	// Snapshot returns every item in the view, and the selector of that data set.
 	Snapshot() (Snapshot, error)
 
-	// Get returns one item. The boolean is false when the view has no item and no tombstone for
-	// that key.
+	// Get returns one item. The boolean is false when the view does not contain the object.
 	Get(kind Kind, key string) (Item, bool, error)
 
-	// All returns every item of one kind, tombstones included.
+	// All returns every item of one kind.
 	All(kind Kind) ([]Item, error)
 }

@@ -1,14 +1,15 @@
 package dataview
 
 import (
+	"fmt"
 	"sync"
 
 	"github.com/launchdarkly/go-jsonstream/v3/jwriter"
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldmodel"
 )
 
-// NewJSONObject returns an Object for JSON as it arrived. It parses the JSON when a caller first
-// asks for the model, and keeps the result.
+// NewJSONObject returns an Object for JSON that a source supplied. Bytes returns that JSON with
+// no change. Item parses the JSON when a caller first asks for the model, and keeps the result.
 func NewJSONObject(kind Kind, raw []byte) Object {
 	return &jsonObject{kind: kind, raw: raw}
 }
@@ -22,8 +23,8 @@ type jsonObject struct {
 	err    error
 }
 
-func (o *jsonObject) Bytes() []byte {
-	return o.raw
+func (o *jsonObject) Bytes() ([]byte, error) {
+	return o.raw, nil
 }
 
 func (o *jsonObject) Item() (any, error) {
@@ -55,9 +56,10 @@ type modelObject struct {
 
 	once sync.Once
 	raw  []byte
+	err  error
 }
 
-func (o *modelObject) Bytes() []byte {
+func (o *modelObject) Bytes() ([]byte, error) {
 	o.once.Do(func() {
 		w := jwriter.NewWriter()
 		switch typed := o.model.(type) {
@@ -66,11 +68,16 @@ func (o *modelObject) Bytes() []byte {
 		case *ldmodel.Segment:
 			ldmodel.MarshalSegmentToJSONWriter(*typed, &w)
 		default:
-			w.Null()
+			o.err = fmt.Errorf("cannot encode an object of type %T", o.model)
+			return
+		}
+		if err := w.Error(); err != nil {
+			o.err = fmt.Errorf("cannot encode object: %w", err)
+			return
 		}
 		o.raw = w.Bytes()
 	})
-	return o.raw
+	return o.raw, o.err
 }
 
 func (o *modelObject) Item() (any, error) {

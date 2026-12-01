@@ -6,12 +6,11 @@ import (
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 )
 
-// FromSDKStore presents an SDK data store as a View.
+// FromSDKStore presents an SDK data store as a View. It exists only while an SDK client supplies
+// relay's data, and goes away with the client.
 //
-// The function supplies the store on each read, because an environment gets its store only when
-// its SDK client starts. Until then the function returns nil, and the view is not initialized.
-//
-// This adapter exists only while an SDK client supplies relay's data.
+// The function supplies the store on each read, because the store does not exist until the
+// client starts. Until then the view is not initialized.
 func FromSDKStore(store func() subsystems.ReadOnlyDataStore) View {
 	return sdkView{store: store}
 }
@@ -51,11 +50,11 @@ func (v sdkView) Get(kind Kind, key string) (Item, bool, error) {
 	if err != nil {
 		return Item{}, false, err
 	}
-	// The SDK store reports a missing item with version -1 and no item.
-	if descriptor.Item == nil && descriptor.Version < 0 {
+	// The SDK store keeps a deleted object as an entry with no item.
+	if descriptor.Item == nil {
 		return Item{}, false, nil
 	}
-	return itemFromSDK(kind, key, descriptor), true, nil
+	return Item{Kind: kind, Key: key, Version: descriptor.Version, Object: newModelObject(descriptor.Item)}, true, nil
 }
 
 func (v sdkView) All(kind Kind) ([]Item, error) {
@@ -114,20 +113,20 @@ func sdkKind(kind Kind) (ldstoretypes.DataKind, bool) {
 	}
 }
 
+// itemsFromSDK converts the objects that exist. The SDK store also returns an entry for each
+// deleted object, and a view does not contain those.
 func itemsFromSDK(kind Kind, descriptors []ldstoretypes.KeyedItemDescriptor) []Item {
 	items := make([]Item, 0, len(descriptors))
 	for _, descriptor := range descriptors {
-		items = append(items, itemFromSDK(kind, descriptor.Key, descriptor.Item))
+		if descriptor.Item.Item == nil {
+			continue
+		}
+		items = append(items, Item{
+			Kind:    kind,
+			Key:     descriptor.Key,
+			Version: descriptor.Item.Version,
+			Object:  newModelObject(descriptor.Item.Item),
+		})
 	}
 	return items
-}
-
-func itemFromSDK(kind Kind, key string, descriptor ldstoretypes.ItemDescriptor) Item {
-	item := Item{Kind: kind, Key: key, Version: descriptor.Version}
-	if descriptor.Item == nil {
-		item.Deleted = true
-	} else {
-		item.Object = newModelObject(descriptor.Item)
-	}
-	return item
 }
