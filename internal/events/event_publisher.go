@@ -93,14 +93,12 @@ type HTTPEventPublisher struct {
 	wg          sync.WaitGroup
 	inputQueue  chan interface{}
 
-	// Acts as a signal to tell the publisher any future events can just be
-	// dropped.
-	//
-	// When event sending encounters an unrecoverable failure, we don't want to
-	// continue sending events. However, the publisher needs to continue draining
-	// the publisher channel to prevent go routines from backing up.
-	disableQueue chan interface{}
-	disabled     bool
+	// cooldown governs whether a flush actually delivers or is discarded as a no-op. On an
+	// unexpected delivery failure (such as an invalid SDK key) it opens a bounded, self-recovering
+	// backoff window instead of disabling delivery permanently. nowFn is its clock, overridable in
+	// tests.
+	cooldown *syncCooldown
+	nowFn    func() time.Time
 
 	queues          map[EventPayloadMetadata]*publisherQueue
 	capacity        int
@@ -184,6 +182,18 @@ func (o OptionInitialCapacity) apply(p *HTTPEventPublisher) error {
 	return nil
 }
 
+// optionCooldownNow overrides the cooldown clock. It is used only by tests in this package to
+// drive cooldown windows deterministically without waiting real time.
+type optionCooldownNow struct{ now func() time.Time }
+
+//nolint:unparam // the error result is required by the OptionType interface
+func (o optionCooldownNow) apply(p *HTTPEventPublisher) error {
+	if o.now != nil {
+		p.nowFn = o.now
+	}
+	return nil
+}
+
 // NewHTTPEventPublisher creates a new HTTPEventPublisher.
 func NewHTTPEventPublisher(authKey credential.SDKCredential, httpConfig httpconfig.HTTPConfig, logger *slog.Logger, options ...OptionType) (*HTTPEventPublisher, error) {
 	closer := make(chan struct{})
@@ -195,17 +205,16 @@ func NewHTTPEventPublisher(authKey credential.SDKCredential, httpConfig httpconf
 	}
 	baseHeaders.Del("Authorization") // we don't necessarily want an SDK key here - we'll decide in makeEventSender()
 	inputQueue := make(chan interface{}, inputQueueSize)
-	disableQueue := make(chan interface{}, 1)
 	p := &HTTPEventPublisher{
-		baseHeaders:  baseHeaders,
-		client:       client,
-		eventsURI:    *defaultEventsBaseURI,
-		authKey:      authKey,
-		closer:       closer,
-		capacity:     defaultCapacity,
-		inputQueue:   inputQueue,
-		disableQueue: disableQueue,
-		logger:       logger,
+		baseHeaders: baseHeaders,
+		client:      client,
+		eventsURI:   *defaultEventsBaseURI,
+		authKey:     authKey,
+		closer:      closer,
+		capacity:    defaultCapacity,
+		inputQueue:  inputQueue,
+		nowFn:       time.Now,
+		logger:      logger,
 	}
 
 	flushInterval := defaultFlushInterval
@@ -225,6 +234,10 @@ func NewHTTPEventPublisher(authKey credential.SDKCredential, httpConfig httpconf
 	if p.eventMetrics == nil {
 		p.eventMetrics = NoOpEventMetrics{}
 	}
+	if p.nowFn == nil {
+		p.nowFn = time.Now
+	}
+	p.cooldown = newSyncCooldown(p.nowFn)
 	p.queues = make(map[EventPayloadMetadata]*publisherQueue)
 	p.wg.Add(1)
 
@@ -239,18 +252,7 @@ func NewHTTPEventPublisher(authKey credential.SDKCredential, httpConfig httpconf
 		EventLoop:
 			for {
 				select {
-				case <-disableQueue:
-					p.logger.Warn("discarding in-memory and all future events due to unrecoverable failure when sending events")
-					ticker.Stop()
-					// Ensure we free up as much memory as we can by clearing any pending events
-					p.queues = make(map[EventPayloadMetadata]*publisherQueue)
-					p.disabled = true
-					p.eventMetrics.RecordPendingEvents(0)
 				case e := <-inputQueue:
-					if p.disabled {
-						continue
-					}
-
 					switch e := e.(type) {
 					case flush:
 						p.flush()
@@ -318,10 +320,18 @@ func (p *HTTPEventPublisher) totalPendingEvents() int {
 
 func (p *HTTPEventPublisher) ReplaceCredential(newCredential credential.SDKCredential) { //nolint:revive // method is already documented in interface
 	p.lock.Lock()
+	replaced := false
 	if reflect.TypeOf(newCredential) == reflect.TypeOf(p.authKey) {
 		p.authKey = newCredential
+		replaced = true
 	}
 	p.lock.Unlock()
+	if replaced {
+		// A new credential may fix whatever caused an unexpected failure (for example an invalid
+		// SDK key), so clear any active cooldown and let the next flush attempt delivery right away
+		// rather than waiting out the window against the old key.
+		p.cooldown.clear()
+	}
 }
 
 func (p *HTTPEventPublisher) Publish(metadata EventPayloadMetadata, events ...json.RawMessage) { //nolint:revive // method is already documented in interface
@@ -372,6 +382,24 @@ func (p *HTTPEventPublisher) flush() {
 			p.logger.Error("unexpected error marshalling event json", "error", err)
 			continue
 		}
+		// Gate the batch on the delivery cooldown. The in-cooldown check and the token issue are one
+		// atomic step, so a window opening on a delivery goroutine either diverts this batch to the
+		// discard path or makes the dispatched token stale.
+		token, mayDeliver := p.cooldown.beginDeliveryUnlessInCooldown()
+		if !mayDeliver {
+			// A cooldown window is open: discard this batch with no delivery attempt (the same
+			// disposal the old permanent-disable path did, but self-recovering). Record it on the
+			// dedicated discard counter rather than as a failed send.
+			p.eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{DiscardedInCooldown: true})
+			remaining := p.cooldown.remaining().Round(time.Second)
+			if p.cooldown.takeDiscardWarning() {
+				p.logger.Warn("discarding events while event delivery is cooling down after an unexpected failure", "count", count, "remaining", remaining)
+			} else {
+				p.logger.Debug("discarding events while event delivery is cooling down", "count", count, "remaining", remaining)
+			}
+			continue
+		}
+
 		p.wg.Add(1)
 
 		schemaVersion := metadata.SchemaVersion
@@ -405,18 +433,23 @@ func (p *HTTPEventPublisher) flush() {
 				EnableCompression: true,
 			}
 			result := ldevents.SendEventDataWithRetry(sendConfig, ldevents.AnalyticsEventDataKind, p.uriPath, payload, count)
-			if result.Success {
+			switch {
+			case result.Success:
 				eventMetrics.RecordEventsSent(count)
 				eventMetrics.RecordEventsBytesSent(len(payload))
-			} else {
-				eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{
-					StatusCode: result.StatusCode,
-				})
+				if p.cooldown.recordSuccess(token) {
+					p.logger.Info("event delivery resumed after cooldown")
+				}
+			case result.IsUnexpectedFailure():
+				eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{StatusCode: result.StatusCode})
+				if window, opened := p.cooldown.recordUnexpectedFailure(token); opened {
+					p.logger.Warn("pausing event delivery after an unexpected failure (for example an invalid SDK key); it will resume automatically", "cooldown", window.Round(time.Second))
+				}
+			default:
+				eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{StatusCode: result.StatusCode})
+				p.cooldown.recordFailure(token)
 			}
 			p.wg.Done()
-			if result.MustShutDown {
-				p.disableQueue <- struct{}{}
-			}
 		}()
 	}
 	p.eventMetrics.RecordPendingEvents(p.totalPendingEvents())
@@ -426,6 +459,5 @@ func (p *HTTPEventPublisher) Close() { //nolint:revive // method is already docu
 	p.closeOnce.Do(func() {
 		close(p.closer)
 		p.wg.Wait()
-		close(p.disableQueue)
 	})
 }
