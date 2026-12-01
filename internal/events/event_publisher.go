@@ -224,9 +224,6 @@ func NewHTTPEventPublisher(authKey credential.SDKCredential, httpConfig httpconf
 	if p.eventMetrics == nil {
 		p.eventMetrics = NoOpEventMetrics{}
 	}
-	if p.nowFn == nil {
-		p.nowFn = time.Now
-	}
 	p.cooldown = newSyncCooldown(p.nowFn)
 	p.queues = make(map[EventPayloadMetadata]*publisherQueue)
 	p.wg.Add(1)
@@ -346,9 +343,13 @@ func (p *HTTPEventPublisher) flush() {
 		discardingUnusedBuffers = true
 	}
 
-	// We access p.authKey under lock because it can change
+	// We access p.authKey under lock because it can change. The window token is issued under the
+	// same lock: ReplaceCredential swaps the key and clears the cooldown under the write lock, so a
+	// delivery made with a key that has since been replaced always carries a stale window token,
+	// and its failure cannot open a window against the new key.
 	p.lock.RLock()
 	authKey := p.authKey
+	windowToken := p.cooldown.beginDelivery()
 	p.lock.RUnlock()
 
 	for metadata, queue := range queues {
@@ -356,19 +357,19 @@ func (p *HTTPEventPublisher) flush() {
 		if count == 0 {
 			continue
 		}
-		payload, err := json.Marshal(queue.events)
+		inCooldown := p.cooldown.inCooldown()
+		var payload []byte
+		var err error
+		if !inCooldown {
+			payload, err = json.Marshal(queue.events)
+		}
 		queue.events = queue.events[0:0]
 		if discardingUnusedBuffers {
 			p.queues[metadata] = queue
 		}
-		if err != nil { // COVERAGE: can't happen in unit tests
-			p.logger.Error("unexpected error marshalling event json", "error", err)
-			continue
-		}
-		if p.cooldown.inCooldown() {
-			// A cooldown window is open: discard this batch with no delivery attempt (the same
-			// disposal the old permanent-disable path did, but self-recovering). Record it on the
-			// dedicated discard counter rather than as a failed send.
+		if inCooldown {
+			// A cooldown window is open: discard this batch with no delivery attempt, and record it on
+			// the dedicated discard counter rather than as a failed send.
 			p.eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{DiscardedInCooldown: true})
 			remaining := p.cooldown.remaining().Round(time.Second)
 			if p.warnedDiscardThisWindow.CompareAndSwap(false, true) {
@@ -378,7 +379,10 @@ func (p *HTTPEventPublisher) flush() {
 			}
 			continue
 		}
-		token := p.cooldown.beginDelivery()
+		if err != nil { // COVERAGE: can't happen in unit tests
+			p.logger.Error("unexpected error marshalling event json", "error", err)
+			continue
+		}
 
 		p.wg.Add(1)
 
@@ -417,18 +421,18 @@ func (p *HTTPEventPublisher) flush() {
 			case result.Success:
 				eventMetrics.RecordEventsSent(count)
 				eventMetrics.RecordEventsBytesSent(len(payload))
-				if p.cooldown.recordSuccess(token) {
+				if p.cooldown.recordSuccess(windowToken) {
 					p.logger.Info("event delivery resumed after cooldown")
 				}
 			case result.IsUnexpectedFailure():
 				eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{StatusCode: result.StatusCode})
-				if window, opened := p.cooldown.recordUnexpectedFailure(token); opened {
+				if window, opened := p.cooldown.recordUnexpectedFailure(windowToken); opened {
 					p.warnedDiscardThisWindow.Store(false)
 					p.logger.Warn("pausing event delivery after an unexpected failure (for example an invalid SDK key); it will resume automatically", "cooldown", window.Round(time.Second))
 				}
 			default:
 				eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{StatusCode: result.StatusCode})
-				p.cooldown.recordFailure(token)
+				p.cooldown.recordFailure(windowToken)
 			}
 			p.wg.Done()
 		}()

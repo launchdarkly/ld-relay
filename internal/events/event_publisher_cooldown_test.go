@@ -232,6 +232,65 @@ func TestHTTPEventPublisherCooldownDiscardWarnsOncePerWindow(t *testing.T) {
 	})
 }
 
+// rotatingEventMetrics calls onDiscard once, from the flush that makes the first in-cooldown
+// discard, so a test can replace the credential part way through a flush.
+type rotatingEventMetrics struct {
+	testEventMetrics
+	once      sync.Once
+	onDiscard func()
+}
+
+func (m *rotatingEventMetrics) RecordEventsFailedSend(count int, metadata EventSendFailureMetadata) {
+	m.testEventMetrics.RecordEventsFailedSend(count, metadata)
+	if metadata.DiscardedInCooldown && m.onDiscard != nil {
+		m.once.Do(m.onDiscard)
+	}
+}
+
+// A credential replaced part way through a flush must not let a later queue in that flush, still
+// sending with the old key, open a new window against the new key.
+func TestHTTPEventPublisherCooldownRotationMidFlushDoesNotReopenWindow(t *testing.T) {
+	clock := newFakeClock()
+	const newKey = "new-key"
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == newKey {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	rec := &rotatingEventMetrics{}
+
+	httphelpers.WithServer(h, func(server *httptest.Server) {
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
+			OptionBaseURI(server.URL),
+			OptionEventMetrics{EventMetrics: rec},
+			optionCooldownNow{now: clock.Now})
+		defer publisher.Close()
+
+		// The old key is rejected, opening a window.
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"e1"`))
+		publisher.Flush()
+		assert.Eventually(t, func() bool { _, failed, _ := rec.counts(); return failed >= 1 }, 2*time.Second, 10*time.Millisecond)
+
+		// The next flush has two queues. The first is discarded in the window, and the credential is
+		// replaced at that point, so the second is sent with the old key and rejected again.
+		rec.onDiscard = func() { publisher.ReplaceCredential(config.SDKKey(newKey)) }
+		publisher.Publish(EventPayloadMetadata{Tags: "a"}, json.RawMessage(`"x"`))
+		publisher.Publish(EventPayloadMetadata{Tags: "b"}, json.RawMessage(`"x"`))
+		publisher.Flush()
+		assert.Eventually(t, func() bool { _, failed, _ := rec.counts(); return failed >= 2 }, 2*time.Second, 10*time.Millisecond,
+			"the queue after the rotation should be sent with the old key")
+
+		// That rejection belongs to the cleared era, so delivery with the new key proceeds at once.
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"good"`))
+		publisher.Flush()
+		assert.Eventually(t, func() bool { sent, _, _ := rec.counts(); return sent >= 1 }, 2*time.Second, 10*time.Millisecond,
+			"an old-key failure after the rotation must not open a window against the new key")
+		assert.False(t, publisher.cooldown.inCooldown())
+	})
+}
+
 // A single flush can fan out to several failing metadata queues. They share one era, so exactly one
 // window must open; the ladder must not step once per queue (which would make the window >= 10 min).
 func TestHTTPEventPublisherCooldownMultiQueueFlushOpensSingleWindow(t *testing.T) {
