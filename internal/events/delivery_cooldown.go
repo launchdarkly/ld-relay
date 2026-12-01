@@ -5,31 +5,26 @@ import (
 	"time"
 )
 
-// The extended-regime cooldown ladder. Windows run 5, 10, 20, 40, then 60 minutes, stepping once
-// per failed probe and clamped at the 1 hour ceiling. They are deliberately not floored at the
-// flush interval.
+// The extended-regime ladder. Windows are deliberately not floored at the flush interval.
 const (
 	cooldownInitialDelay   = 5 * time.Minute
 	cooldownMaxDelay       = time.Hour
 	cooldownResetThreshold = 2
 )
 
-// windowToken identifies the era (the span between window boundaries) in which a delivery was
-// dispatched. The zero value is never current, so an unstamped payload cannot pass for a live
-// delivery.
+// windowToken identifies the span between window boundaries in which a delivery was dispatched.
+// The zero value is never current, so an unstamped payload cannot pass for a live delivery.
 type windowToken struct {
 	generation int
 }
 
-// deliveryCooldownTracker decides when event delivery is in a cooldown window after an unexpected
-// failure, so that a condition such as an invalid SDK key backs delivery off in bounded windows
-// and recovers on its own instead of disabling delivery permanently. An outcome reported with a
-// stale windowToken updates nothing, which confines ladder movement and the success streak to
-// actual probes when deliveries overlap a window boundary.
+// deliveryCooldownTracker decides when analytics event delivery is in a cooldown window after an
+// unexpected failure, so that a condition such as an invalid SDK key backs delivery off instead
+// of permanently disabling it. Outcomes with a stale windowToken update nothing, which confines
+// ladder movement and the success streak to actual probes under concurrent deliveries.
 //
-// The tracker is pure state: it starts no timers and does no I/O or logging. It is NOT safe for
-// concurrent use; a caller that dispatches deliveries from multiple goroutines must serialize
-// access to it (see the publisher's mutex-guarded use).
+// The tracker is pure state: it starts no timers and does no I/O or logging. It is not safe for
+// concurrent use; see syncCooldown.
 type deliveryCooldownTracker struct {
 	nowFn                func() time.Time
 	attempts             int
@@ -73,19 +68,19 @@ func (c *deliveryCooldownTracker) remaining() time.Duration {
 }
 
 // recordSuccess records a successful delivery. The retry state resets only after
-// cooldownResetThreshold consecutive successes. It returns true when this success is the first
-// probe after a window ended.
+// cooldownResetThreshold consecutive successes. It returns true when this success is the first probe
+// after a window ended.
 func (c *deliveryCooldownTracker) recordSuccess(token windowToken) (resumed bool) {
 	if !c.isCurrent(token) {
 		return false
 	}
-	if c.inCooldown() { // defensive; a current token cannot originate inside a window
+	if c.inCooldown() { // COVERAGE: defensive; a current token cannot originate inside a window
 		return false
 	}
 	if !c.windowEnd.IsZero() {
 		c.windowEnd = time.Time{}
 		resumed = true
-		// The probe ends the window: the tokens previously given out go stale.
+		// The probe ends the window: the tokens previously given out go stale
 		c.epoch++
 	}
 	c.consecutiveSuccesses++
@@ -108,12 +103,12 @@ func (c *deliveryCooldownTracker) recordFailure(token windowToken) {
 	if !c.isCurrent(token) {
 		return
 	}
-	if c.inCooldown() { // defensive; a current token cannot originate inside a window
+	if c.inCooldown() { // COVERAGE: defensive; a current token cannot originate inside a window
 		return
 	}
 	if !c.windowEnd.IsZero() {
 		// A probe that fails recoverably still ends the window: clear it so a later success is
-		// not misreported as the resumption.
+		// not misreported as the resumption
 		c.windowEnd = time.Time{}
 		c.epoch++
 	}
@@ -121,7 +116,7 @@ func (c *deliveryCooldownTracker) recordFailure(token windowToken) {
 
 // recordUnexpectedFailure records a delivery failure classified as unexpected, opening a cooldown
 // window. A stale token still breaks the consecutive-success streak but never opens or steps a
-// window. It returns the length of the window that was opened, and whether one was opened.
+// window.
 func (c *deliveryCooldownTracker) recordUnexpectedFailure(token windowToken) (time.Duration, bool) {
 	if token == (windowToken{}) {
 		return 0, false // unstamped: not the outcome of a real delivery
@@ -131,7 +126,7 @@ func (c *deliveryCooldownTracker) recordUnexpectedFailure(token windowToken) (ti
 	if !c.isCurrent(token) {
 		return 0, false
 	}
-	if c.inCooldown() { // defensive; a current token cannot originate inside a window
+	if c.inCooldown() { // COVERAGE: defensive; a current token cannot originate inside a window
 		return 0, false
 	}
 	c.attempts++
@@ -147,31 +142,38 @@ func (c *deliveryCooldownTracker) recordUnexpectedFailure(token windowToken) (ti
 	return window, true
 }
 
-// syncCooldown wraps deliveryCooldownTracker with a mutex so the publisher's dispatch goroutine
-// (which decides per flush whether to deliver or discard) and its delivery goroutines (which
-// report outcomes concurrently) can share one tracker safely. One instance exists per
-// HTTPEventPublisher, matching Relay's per-publisher shutdown scope.
+// clear resets all cooldown state, for when the cause of the failures is known to be fixed (for
+// example, a replaced credential).
+func (c *deliveryCooldownTracker) clear() {
+	// Advance the epoch (rather than resetting it) so an outcome for a token issued before the clear
+	// is stale and cannot reopen a window. Everything else about the backoff state is reset.
+	c.epoch++
+	c.windowEnd = time.Time{}
+	c.attempts = 0
+	c.consecutiveSuccesses = 0
+}
+
+// syncCooldown is a deliveryCooldownTracker guarded by a mutex, with the same methods, so tokens
+// can be issued on one goroutine while outcomes are reported concurrently from others.
 type syncCooldown struct {
-	mu              sync.Mutex
-	t               *deliveryCooldownTracker
-	lastWarnedEpoch int
+	mu sync.Mutex
+	t  *deliveryCooldownTracker
 }
 
 func newSyncCooldown(nowFn func() time.Time) *syncCooldown {
 	return &syncCooldown{t: newDeliveryCooldownTracker(nowFn)}
 }
 
-// beginDeliveryUnlessInCooldown atomically reports whether delivery may proceed now. When ok is
-// true the caller must dispatch the delivery and later report its outcome with the returned token;
-// when ok is false a cooldown window is open and the batch must be discarded with no delivery
-// attempt.
-func (s *syncCooldown) beginDeliveryUnlessInCooldown() (token windowToken, ok bool) {
+func (s *syncCooldown) inCooldown() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.t.inCooldown() {
-		return windowToken{}, false
-	}
-	return s.t.beginDelivery(), true
+	return s.t.inCooldown()
+}
+
+func (s *syncCooldown) beginDelivery() windowToken {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.t.beginDelivery()
 }
 
 func (s *syncCooldown) recordSuccess(token windowToken) (resumed bool) {
@@ -186,7 +188,7 @@ func (s *syncCooldown) recordFailure(token windowToken) {
 	s.t.recordFailure(token)
 }
 
-func (s *syncCooldown) recordUnexpectedFailure(token windowToken) (window time.Duration, opened bool) {
+func (s *syncCooldown) recordUnexpectedFailure(token windowToken) (time.Duration, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.t.recordUnexpectedFailure(token)
@@ -198,29 +200,8 @@ func (s *syncCooldown) remaining() time.Duration {
 	return s.t.remaining()
 }
 
-// takeDiscardWarning returns true at most once per cooldown window, so the first in-window discard
-// can be logged at a higher level and the rest at debug.
-func (s *syncCooldown) takeDiscardWarning() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.t.epoch != s.lastWarnedEpoch {
-		s.lastWarnedEpoch = s.t.epoch
-		return true
-	}
-	return false
-}
-
-// clear resets all cooldown state. It is used when the credential is replaced: the operator has
-// supplied a new key, so there is no reason to keep backing off against the old one.
 func (s *syncCooldown) clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Advance the epoch (rather than resetting it) so a delivery that was already in flight when
-	// the credential was replaced is treated as stale and cannot reopen a window after the clear.
-	// Everything else about the backoff state is reset.
-	s.t.epoch++
-	s.t.windowEnd = time.Time{}
-	s.t.attempts = 0
-	s.t.consecutiveSuccesses = 0
-	s.lastWarnedEpoch = 0
+	s.t.clear()
 }

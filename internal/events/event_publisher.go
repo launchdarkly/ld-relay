@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
@@ -97,8 +98,9 @@ type HTTPEventPublisher struct {
 	// unexpected delivery failure (such as an invalid SDK key) it opens a bounded, self-recovering
 	// backoff window instead of disabling delivery permanently. nowFn is its clock, overridable in
 	// tests.
-	cooldown *syncCooldown
-	nowFn    func() time.Time
+	cooldown                *syncCooldown
+	nowFn                   func() time.Time
+	warnedDiscardThisWindow atomic.Bool // limits the in-window discard warning to once per cooldown window
 
 	queues          map[EventPayloadMetadata]*publisherQueue
 	capacity        int
@@ -308,18 +310,11 @@ func (p *HTTPEventPublisher) totalPendingEvents() int {
 
 func (p *HTTPEventPublisher) ReplaceCredential(newCredential credential.SDKCredential) { //nolint:revive // method is already documented in interface
 	p.lock.Lock()
-	replaced := false
 	if reflect.TypeOf(newCredential) == reflect.TypeOf(p.authKey) {
 		p.authKey = newCredential
-		replaced = true
-	}
-	p.lock.Unlock()
-	if replaced {
-		// A new credential may fix whatever caused an unexpected failure (for example an invalid
-		// SDK key), so clear any active cooldown and let the next flush attempt delivery right away
-		// rather than waiting out the window against the old key.
 		p.cooldown.clear()
 	}
+	p.lock.Unlock()
 }
 
 func (p *HTTPEventPublisher) Publish(metadata EventPayloadMetadata, events ...json.RawMessage) { //nolint:revive // method is already documented in interface
@@ -370,23 +365,20 @@ func (p *HTTPEventPublisher) flush() {
 			p.logger.Error("unexpected error marshalling event json", "error", err)
 			continue
 		}
-		// Gate the batch on the delivery cooldown. The in-cooldown check and the token issue are one
-		// atomic step, so a window opening on a delivery goroutine either diverts this batch to the
-		// discard path or makes the dispatched token stale.
-		token, mayDeliver := p.cooldown.beginDeliveryUnlessInCooldown()
-		if !mayDeliver {
+		if p.cooldown.inCooldown() {
 			// A cooldown window is open: discard this batch with no delivery attempt (the same
 			// disposal the old permanent-disable path did, but self-recovering). Record it on the
 			// dedicated discard counter rather than as a failed send.
 			p.eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{DiscardedInCooldown: true})
 			remaining := p.cooldown.remaining().Round(time.Second)
-			if p.cooldown.takeDiscardWarning() {
+			if p.warnedDiscardThisWindow.CompareAndSwap(false, true) {
 				p.logger.Warn("discarding events while event delivery is cooling down after an unexpected failure", "count", count, "remaining", remaining)
 			} else {
-				p.logger.Debug("discarding events while event delivery is cooling down", "count", count, "remaining", remaining)
+				p.logger.Debug("discarding events while event delivery is cooling down after an unexpected failure", "count", count, "remaining", remaining)
 			}
 			continue
 		}
+		token := p.cooldown.beginDelivery()
 
 		p.wg.Add(1)
 
@@ -431,6 +423,7 @@ func (p *HTTPEventPublisher) flush() {
 			case result.IsUnexpectedFailure():
 				eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{StatusCode: result.StatusCode})
 				if window, opened := p.cooldown.recordUnexpectedFailure(token); opened {
+					p.warnedDiscardThisWindow.Store(false)
 					p.logger.Warn("pausing event delivery after an unexpected failure (for example an invalid SDK key); it will resume automatically", "cooldown", window.Round(time.Second))
 				}
 			default:

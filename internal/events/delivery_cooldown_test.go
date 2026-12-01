@@ -29,7 +29,7 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-// failPastWindow records an unexpected failure on a fresh delivery and then advances the clock past
+// failPastWindow records an unexpected failure on a fresh attempt and then advances the clock past
 // the window it opened, returning the window length.
 func failPastWindow(t *testing.T, c *fakeClock, tr *deliveryCooldownTracker) time.Duration {
 	t.Helper()
@@ -150,36 +150,27 @@ func TestCooldownResumeReportedOnlyOnce(t *testing.T) {
 	assert.False(t, tr.recordSuccess(tr.beginDelivery())) // only reported once
 }
 
-func TestSyncCooldownBeginDeliveryUnlessInCooldown(t *testing.T) {
+func TestSyncCooldownInCooldown(t *testing.T) {
 	c := newFakeClock()
 	s := newSyncCooldown(c.Now)
-	token, ok := s.beginDeliveryUnlessInCooldown()
-	assert.True(t, ok)
-	window, opened := s.recordUnexpectedFailure(token)
+	assert.False(t, s.inCooldown())
+	window, opened := s.recordUnexpectedFailure(s.beginDelivery())
 	assert.True(t, opened)
 	assert.Equal(t, 5*time.Minute, window)
-	// While the window is open, delivery is not permitted.
-	_, ok = s.beginDeliveryUnlessInCooldown()
-	assert.False(t, ok)
-	// After the window elapses, delivery is permitted again.
+	assert.True(t, s.inCooldown(), "a window is open after an unexpected failure")
 	c.Advance(window + time.Second)
-	_, ok = s.beginDeliveryUnlessInCooldown()
-	assert.True(t, ok)
+	assert.False(t, s.inCooldown(), "the window elapses")
 }
 
 func TestSyncCooldownClearResetsState(t *testing.T) {
 	c := newFakeClock()
 	s := newSyncCooldown(c.Now)
-	token, _ := s.beginDeliveryUnlessInCooldown()
-	s.recordUnexpectedFailure(token)
-	_, ok := s.beginDeliveryUnlessInCooldown()
-	assert.False(t, ok, "should be in cooldown")
+	s.recordUnexpectedFailure(s.beginDelivery())
+	assert.True(t, s.inCooldown(), "should be in cooldown")
 	s.clear()
-	_, ok = s.beginDeliveryUnlessInCooldown()
-	assert.True(t, ok, "clear should have ended the cooldown")
+	assert.False(t, s.inCooldown(), "clear should have ended the cooldown")
 	// After clear the ladder restarts at the initial delay.
-	token, _ = s.beginDeliveryUnlessInCooldown()
-	window, _ := s.recordUnexpectedFailure(token)
+	window, _ := s.recordUnexpectedFailure(s.beginDelivery())
 	assert.Equal(t, 5*time.Minute, window)
 }
 
@@ -187,30 +178,14 @@ func TestSyncCooldownClearStalesInFlightDelivery(t *testing.T) {
 	c := newFakeClock()
 	s := newSyncCooldown(c.Now)
 	// A delivery is dispatched against the old credential (no window open yet).
-	inFlight, ok := s.beginDeliveryUnlessInCooldown()
-	assert.True(t, ok)
+	inFlight := s.beginDelivery()
 	// The credential is replaced before that delivery's outcome comes back.
 	s.clear()
 	// The straggler's unexpected failure is about the old credential and must not reopen a window
 	// after the clear; its token is now stale.
 	_, opened := s.recordUnexpectedFailure(inFlight)
 	assert.False(t, opened, "a delivery in flight across clear() must not reopen a window")
-	_, ok = s.beginDeliveryUnlessInCooldown()
-	assert.True(t, ok, "no window should be open after clear")
-}
-
-func TestSyncCooldownTakeDiscardWarningOncePerWindow(t *testing.T) {
-	c := newFakeClock()
-	s := newSyncCooldown(c.Now)
-	token, _ := s.beginDeliveryUnlessInCooldown()
-	s.recordUnexpectedFailure(token)
-	assert.True(t, s.takeDiscardWarning(), "first discard in a window warns")
-	assert.False(t, s.takeDiscardWarning(), "subsequent discards in the same window do not")
-	// A new window warns again.
-	c.Advance(5*time.Minute + time.Second)
-	token, _ = s.beginDeliveryUnlessInCooldown()
-	s.recordUnexpectedFailure(token)
-	assert.True(t, s.takeDiscardWarning(), "a new window warns again")
+	assert.False(t, s.inCooldown(), "no window should be open after clear")
 }
 
 // TestSyncCooldownConcurrentOutcomes exercises the mutex under concurrent record calls so the race
@@ -223,12 +198,11 @@ func TestSyncCooldownConcurrentOutcomes(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			token, ok := s.beginDeliveryUnlessInCooldown()
-			if !ok {
+			if s.inCooldown() {
 				_ = s.remaining()
-				_ = s.takeDiscardWarning()
 				return
 			}
+			token := s.beginDelivery()
 			s.recordUnexpectedFailure(token)
 			s.recordFailure(token)
 			s.recordSuccess(token)

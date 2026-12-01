@@ -5,11 +5,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/launchdarkly/ld-relay/v9/config"
+	"github.com/launchdarkly/ld-relay/v9/internal/logging/logtest"
 
 	"github.com/launchdarkly/go-test-helpers/v3/httphelpers"
 
@@ -169,6 +171,64 @@ func TestHTTPEventPublisherCooldownClearedOnCredentialRotation(t *testing.T) {
 			sent, _, _ := rec.counts()
 			return sent >= 1
 		}, 2*time.Second, 10*time.Millisecond, "credential rotation should clear the cooldown and let delivery resume at once")
+	})
+}
+
+// The first in-window discard warns and the rest log at debug, until the next window opens.
+func TestHTTPEventPublisherCooldownDiscardWarnsOncePerWindow(t *testing.T) {
+	clock := newFakeClock()
+	rec := &testEventMetrics{}
+	h := &countingFlipHandler{status: http.StatusUnauthorized}
+	logger, logs := logtest.NewMockLogger()
+	logs.SetLevel(slog.LevelDebug)
+	const discardWarning = "discarding events while event delivery is cooling down after an unexpected failure"
+	countWarnings := func() int {
+		n := 0
+		for _, m := range logs.Messages(slog.LevelWarn) {
+			if strings.Contains(m, discardWarning) {
+				n++
+			}
+		}
+		return n
+	}
+
+	httphelpers.WithServer(h, func(server *httptest.Server) {
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), logger,
+			OptionBaseURI(server.URL),
+			OptionEventMetrics{EventMetrics: rec},
+			optionCooldownNow{now: clock.Now})
+		defer publisher.Close()
+
+		discard := func(atLeast int) {
+			assert.Eventually(t, func() bool {
+				publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
+				publisher.Flush()
+				_, _, discarded := rec.counts()
+				return discarded >= atLeast
+			}, 2*time.Second, 10*time.Millisecond)
+		}
+
+		// The 401 opens a window; several discards in it produce one warning.
+		discard(3)
+		assert.Equal(t, 1, countWarnings(), "only the first discard in a window warns")
+
+		// The window elapses, the probe 401s again and opens a new window, which warns again.
+		clock.Advance(6 * time.Minute)
+		_, failedBefore, _ := rec.counts()
+		assert.Eventually(t, func() bool {
+			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"probe"`))
+			publisher.Flush()
+			_, failed, _ := rec.counts()
+			return failed > failedBefore
+		}, 2*time.Second, 10*time.Millisecond, "the probe after the window should be attempted")
+		// The flag is reset just after the window opens, so a discard racing that reset can log at
+		// debug and the warning comes on the next discard instead.
+		assert.Eventually(t, func() bool {
+			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
+			publisher.Flush()
+			return countWarnings() == 2
+		}, 2*time.Second, 10*time.Millisecond, "a new window warns again")
+		assert.Equal(t, 2, countWarnings(), "and only once")
 	})
 }
 
