@@ -16,6 +16,18 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// optionCooldownNow overrides the publisher's cooldown clock so tests can drive cooldown windows
+// deterministically without waiting real time.
+type optionCooldownNow struct{ now func() time.Time }
+
+//nolint:unparam // the error result is required by the OptionType interface
+func (o optionCooldownNow) apply(p *HTTPEventPublisher) error {
+	if o.now != nil {
+		p.nowFn = o.now
+	}
+	return nil
+}
+
 // countingFlipHandler is an events endpoint whose status code can be flipped mid-test, and which
 // counts the delivery attempts it actually received.
 type countingFlipHandler struct {

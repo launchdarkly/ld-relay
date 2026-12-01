@@ -182,18 +182,6 @@ func (o OptionInitialCapacity) apply(p *HTTPEventPublisher) error {
 	return nil
 }
 
-// optionCooldownNow overrides the cooldown clock. It is used only by tests in this package to
-// drive cooldown windows deterministically without waiting real time.
-type optionCooldownNow struct{ now func() time.Time }
-
-//nolint:unparam // the error result is required by the OptionType interface
-func (o optionCooldownNow) apply(p *HTTPEventPublisher) error {
-	if o.now != nil {
-		p.nowFn = o.now
-	}
-	return nil
-}
-
 // NewHTTPEventPublisher creates a new HTTPEventPublisher.
 func NewHTTPEventPublisher(authKey credential.SDKCredential, httpConfig httpconfig.HTTPConfig, logger *slog.Logger, options ...OptionType) (*HTTPEventPublisher, error) {
 	closer := make(chan struct{})
