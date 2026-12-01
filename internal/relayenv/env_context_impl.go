@@ -1,7 +1,6 @@
 package relayenv
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/datadestination"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/logging"
 	"github.com/launchdarkly/ld-relay/v9/internal/metrics"
 
@@ -30,7 +30,6 @@ import (
 	"github.com/launchdarkly/go-server-sdk/v7/ldcomponents"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -91,12 +90,16 @@ type EnvContextImplParams struct {
 
 type envContextImpl struct {
 	mu sync.RWMutex
+	// objectMetrics counts the objects that the serving code leaves out of responses. It is set
+	// before the SDK client starts, so no object reaches omitObject before then.
+	objectMetrics *metrics.ObjectMetricsRecorder
 	// client is the environment's single SDK client. A key rotation re-keys this client in place
 	// rather than building a replacement. A rotation builds one only when there is no client. So an
 	// environment never holds two data systems and never holds two copies of the environment's data.
 	client          sdks.LDClientContext
 	logger          *slog.Logger
 	wrapper         *datadestination.DataDestinationWrapper
+	view            dataview.View
 	identifiers     EnvIdentifiers
 	secureMode      bool
 	envStreams      *streams.EnvStreams
@@ -147,12 +150,6 @@ type envContextImpl struct {
 	// internally synchronized and needs no zero-value setup. It is deliberately not guarded by
 	// mu: the field itself is never reassigned.
 	pollFlightGroup singleflight.Group
-}
-
-// Implementation of the DataStoreQueries interface that the streams package uses as an abstraction of
-// accessing our data store.
-type envContextStoreQueries struct {
-	context *envContextImpl
 }
 
 // Implementation of the EnvStreamUpdates interface that intercepts all updates from the SDK to the
@@ -248,26 +245,26 @@ func NewEnvContext(
 		// envContextStreamUpdates methods.
 	}
 
+	envStreamUpdates := &envContextStreamUpdates{
+		context: envContext,
+	}
+	wrapper := datadestination.NewDataDesinationWrapper(envStreamUpdates)
+	envContext.wrapper = wrapper
+	envContext.view = dataview.FromSDKStore(wrapper.GetReadOnlyStore, envContext.omitObject)
+
 	envStreams := streams.NewEnvStreams(
 		params.StreamProviders,
-		envContextStoreQueries{envContext},
+		envContext.view,
 		allConfig.Main.HeartbeatInterval.GetOrElse(config.DefaultHeartbeatInterval),
 		envLogger,
 	)
 	envContext.envStreams = envStreams
 	thingsToCleanUp.AddCloser(envStreams)
 
-	envStreamUpdates := &envContextStreamUpdates{
-		context: envContext,
-	}
-
 	allCreds := envContext.keyRotator.AllCredentials()
 	for _, c := range allCreds {
 		envStreams.AddCredential(c)
 	}
-
-	wrapper := datadestination.NewDataDesinationWrapper(envStreamUpdates)
-	envContext.wrapper = wrapper
 
 	streamURI := allConfig.Main.StreamURI.String() // config.ValidateConfig has ensured that this has a value
 	baseURI := allConfig.Main.BaseURI.String()
@@ -303,6 +300,9 @@ func NewEnvContext(
 	}
 
 	envContext.metricsEnv = em
+	if em != nil {
+		envContext.objectMetrics = em.NewObjectMetricsRecorder(params.MetricsManager.GetInstruments())
+	}
 
 	// Create an EventMetrics recorder for the event dispatchers to use when reporting
 	// internal metrics like dropped events. This must be done after the EnvironmentManager
@@ -325,7 +325,7 @@ func NewEnvContext(
 				envLogger,
 				allConfig.Events,
 				httpConfig,
-				wrapper,
+				envContext.view,
 				0, // 0 here means "use the default interval for any periodic cleanup task you may need to run"
 				eventMetrics,
 			)
@@ -527,11 +527,8 @@ func (c *envContextImpl) startSDKClient(sdkKey config.SDKKey, readyCh chan<- Env
 			}
 		}
 
-		// The data store instance is created by the SDK when it creates the client. Now that
-		// we have a data store, we can finish setting up the Evaluator that we'll use for this
-		// environment.
-		store := c.wrapper.GetReadOnlyStore()
-		dataProvider := ldstoreimpl.NewDataStoreEvaluatorDataProvider(store, logging.NewLDLogBridge(c.logger))
+		// The evaluator reads flags and segments through the view, the same as the other serving code.
+		dataProvider := dataview.NewEvaluatorDataProvider(c.view, c.logger)
 		evalOptions := []ldeval.EvaluatorOption{
 			// We're setting EnableSecondaryKey because we may be doing evaluations for client-side SDKs that
 			// are sending old-style user data with the "secondary" attribute. This option doesn't affect
@@ -848,8 +845,8 @@ func (c *envContextImpl) GetClient() sdks.LDClientContext {
 	return c.client
 }
 
-func (c *envContextImpl) GetStore() subsystems.ReadOnlyDataStore {
-	return c.wrapper.GetReadOnlyStore()
+func (c *envContextImpl) GetView() dataview.View {
+	return c.view
 }
 
 func (c *envContextImpl) GetEvaluator() ldeval.Evaluator {
@@ -1127,45 +1124,39 @@ func (c *envContextImpl) setBigSegmentsExist() {
 	}
 }
 
-func (q envContextStoreQueries) IsInitialized() bool {
-	if s := q.context.wrapper.GetReadOnlyStore(); s != nil {
-		return s.IsInitialized()
-	}
-	return false
-}
-
-func (q envContextStoreQueries) Snapshot() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
-	if s := q.context.wrapper.GetReadOnlyStore(); s != nil {
-		return s.Snapshot()
-	}
-	return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{}, subsystems.NoSelector(), nil
-}
-
-func (u *envContextStreamUpdates) handleBigSegments(events []subsystems.Change) {
+// handleBigSegments starts the big segment synchronizer when the update contains a big segment. The
+// synchronizer waits until then, because most environments have no big segments.
+func (u *envContextStreamUpdates) handleBigSegments(changes []dataview.Item) {
 	if !u.context.bigSegmentSyncConfigured() {
 		return
 	}
-
-	hasBigSegment := false
-	for _, event := range events {
-		if event.Kind == subsystems.SegmentKind {
-			var segment struct {
-				Unbounded bool `json:"unbounded,omitempty"`
-			}
-			if err := json.Unmarshal(event.Object, &segment); err == nil && segment.Unbounded {
-				hasBigSegment = true
-				break
-			}
+	for _, change := range changes {
+		if change.Kind != dataview.KindSegment || change.Deleted {
+			continue
 		}
-	}
-	if hasBigSegment {
-		u.context.setBigSegmentsExist()
+		segment, err := change.Segment()
+		if err != nil {
+			u.context.logger.Warn("cannot parse segment to check for big segments",
+				"kind", change.Kind, "key", change.Key, "error", err)
+			continue
+		}
+		if segment != nil && segment.Unbounded {
+			u.context.setBigSegmentsExist()
+			return
+		}
 	}
 }
 
-func (u *envContextStreamUpdates) Apply(changeSet subsystems.ChangeSet) {
-	u.context.envStreams.Apply(changeSet)
-	u.handleBigSegments(changeSet.Changes())
+// omitObject logs and counts an object that the serving code leaves out of a response.
+func (c *envContextImpl) omitObject(item dataview.Item, failure dataview.Failure, err error) {
+	c.logger.Error("cannot use an object; leaving it out of the response",
+		"kind", item.Kind, "key", item.Key, "failure", failure, "error", err)
+	c.objectMetrics.RecordOmitted(string(item.Kind), string(failure))
+}
+
+func (u *envContextStreamUpdates) Apply(update dataview.Update) {
+	u.context.envStreams.Apply(update)
+	u.handleBigSegments(update.Changes)
 }
 
 func (u *envContextStreamUpdates) InvalidateClientSideState() {

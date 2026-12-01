@@ -115,7 +115,8 @@ const (
 )
 
 // Update is a set of changes to a view, in order. It is complete: a source sends an update only
-// after it has received all of it. A consumer applies an update as it is given.
+// after it has received all of it. A consumer applies an update as it is given. A full update
+// replaces all data, so it contains no deleted items.
 type Update struct {
 	Intent   Intent
 	Selector Selector
@@ -138,4 +139,22 @@ type View interface {
 
 	// All returns every item of one kind.
 	All(kind Kind) ([]Item, error)
+
+	// Omit reports an item that a consumer leaves out because it cannot use the item. The
+	// consumer still serves the other items. Omit logs the failure and counts it in a metric.
+	Omit(item Item, failure Failure, err error)
 }
+
+// Failure tells what a consumer could not do with an object.
+type Failure string
+
+const (
+	// FailureEncode is a failure to get the JSON of an object.
+	FailureEncode Failure = "encode"
+
+	// FailureParse is a failure to parse the JSON of an object into a flag or a segment.
+	FailureParse Failure = "parse"
+)
+
+// OmitFunc receives each item that a consumer of a view leaves out. See View.Omit.
+type OmitFunc func(item Item, failure Failure, err error)

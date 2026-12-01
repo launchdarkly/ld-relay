@@ -10,13 +10,19 @@ import (
 // relay's data, and goes away with the client.
 //
 // The function supplies the store on each read, because the store does not exist until the
-// client starts. Until then the view is not initialized.
-func FromSDKStore(store func() subsystems.ReadOnlyDataStore) View {
-	return sdkView{store: store}
+// client starts. Until then the view is not initialized. The view gives each omitted item to
+// omit.
+func FromSDKStore(store func() subsystems.ReadOnlyDataStore, omit OmitFunc) View {
+	return sdkView{store: store, omit: omit}
 }
 
 type sdkView struct {
 	store func() subsystems.ReadOnlyDataStore
+	omit  OmitFunc
+}
+
+func (v sdkView) Omit(item Item, failure Failure, err error) {
+	v.omit(item, failure, err)
 }
 
 func (v sdkView) Initialized() bool {
@@ -86,6 +92,11 @@ func UpdateFromChangeSet(changeSet subsystems.ChangeSet) (Update, bool) {
 	for _, change := range changeSet.Changes() {
 		item := Item{Kind: Kind(change.Kind), Key: change.Key, Version: change.Version}
 		if change.Action == subsystems.ChangeTypeDelete {
+			// Some SDK sources, such as the FDv1 poll fallback, send each deleted object in a full
+			// transfer. A full update replaces all data, so it does not keep them.
+			if intent == IntentFull {
+				continue
+			}
 			item.Deleted = true
 		} else {
 			item.Object = NewJSONObject(item.Kind, change.Object)

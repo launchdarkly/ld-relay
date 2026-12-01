@@ -23,6 +23,7 @@ import (
 	"github.com/launchdarkly/ld-relay/v9/config"
 	"github.com/launchdarkly/ld-relay/v9/internal/basictypes"
 	"github.com/launchdarkly/ld-relay/v9/internal/bigsegments"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/events"
 	"github.com/launchdarkly/ld-relay/v9/internal/httpconfig"
 	"github.com/launchdarkly/ld-relay/v9/internal/logging"
@@ -104,7 +105,7 @@ func TestConstructorBasicProperties(t *testing.T) {
 	assert.Equal(t, env.GetClient(), requireClientReady(t, clientCh))
 	assert.Nil(t, env.GetInitError())
 
-	assert.NotNil(t, env.GetStore())
+	assert.True(t, env.GetView().Initialized())
 }
 
 func TestConstructorWithOnlySDKKey(t *testing.T) {
@@ -330,7 +331,7 @@ func TestSDKClientCreationFails(t *testing.T) {
 
 	assert.Equal(t, env, requireEnvReady(t, readyCh))
 	assert.Equal(t, fakeError, env.GetInitError())
-	assert.Nil(t, env.GetStore())
+	assert.False(t, env.GetView().Initialized())
 }
 
 func TestDisplayName(t *testing.T) {
@@ -684,6 +685,55 @@ func TestBigSegmentsSynchronizerIsStartedBySingleItemUpdateWithBigSegment(t *tes
 	ensureSynchronizerState(t, synchronizer, true)
 }
 
+func TestBigSegmentsSynchronizerIgnoresDeletedAndUnparsableSegments(t *testing.T) {
+	fakeBigSegmentStoreFactory := func(config.EnvConfig, config.Config, *slog.Logger) (bigsegments.BigSegmentStore, error) {
+		return bigsegments.NewNullBigSegmentStore(), nil
+	}
+	fakeSynchronizerFactory := &mockBigSegmentSynchronizerFactory{}
+
+	env, err := NewEnvContext(EnvContextImplParams{
+		Identifiers:                   EnvIdentifiers{ConfiguredName: st.EnvMain.Name},
+		EnvConfig:                     st.EnvMain.Config,
+		BigSegmentStoreFactory:        fakeBigSegmentStoreFactory,
+		BigSegmentSynchronizerFactory: fakeSynchronizerFactory.create,
+		ClientFactory:                 testclient.FakeLDClientFactory(true),
+		SDKBigSegmentsConfigFactory: ldcomponents.BigSegments(
+			st.ExistingInstance[subsystems.BigSegmentStore](&st.NoOpSDKBigSegmentStore{}),
+		),
+		Logger: slog.Default(),
+	}, nil)
+	require.NoError(t, err)
+	defer env.Close()
+
+	synchronizer := fakeSynchronizerFactory.synchronizer
+	require.NotNil(t, synchronizer)
+	updates := &envContextStreamUpdates{context: env.(*envContextImpl)}
+
+	// A delete has no segment to read, and a segment that does not parse cannot be a big segment.
+	updates.Apply(dataview.Update{
+		Intent:   dataview.IntentChanges,
+		Selector: dataview.Selector{State: "s", Version: 1},
+		Changes: []dataview.Item{
+			{Kind: dataview.KindSegment, Key: "gone", Version: 2, Deleted: true},
+			{Kind: dataview.KindSegment, Key: "bad", Version: 1,
+				Object: dataview.NewJSONObject(dataview.KindSegment, []byte(`{"key": 3, "unbounded": true}`))},
+		},
+	})
+	assert.False(t, synchronizer.isStarted())
+
+	big := ldbuilders.NewSegmentBuilder("big").Unbounded(true).Generation(1).Build()
+	bigJSON, _ := json.Marshal(big)
+	updates.Apply(dataview.Update{
+		Intent:   dataview.IntentChanges,
+		Selector: dataview.Selector{State: "s", Version: 2},
+		Changes: []dataview.Item{
+			{Kind: dataview.KindSegment, Key: big.Key, Version: big.Version,
+				Object: dataview.NewJSONObject(dataview.KindSegment, bigJSON)},
+		},
+	})
+	assert.True(t, synchronizer.isStarted())
+}
+
 func TestReceivingBigSegmentsUpdateCausesClientSideInvalidationEvent(t *testing.T) {
 	envConfig := st.EnvClientSide.Config
 	allConfig := config.Config{}
@@ -839,4 +889,18 @@ func TestEnvironmentLogLevel(t *testing.T) {
 		envLogger.Debug("debug message")
 		assert.Equal(t, []string{"debug message"}, mock.AllMessages())
 	})
+}
+
+func TestOmitObjectLogsTheObjectAndFailure(t *testing.T) {
+	logger, logs := logtest.NewMockLogger()
+	env := &envContextImpl{logger: logger}
+
+	item := dataview.Item{Kind: dataview.KindFlag, Key: "bad-flag", Version: 2}
+	env.omitObject(item, dataview.FailureParse, errors.New("bad JSON"))
+
+	entries := logs.EntriesForLevel(slog.LevelError)
+	require.Len(t, entries, 1)
+	assert.Contains(t, entries[0].Message, "leaving it out of the response")
+	assert.Equal(t, "bad-flag", entries[0].Attrs["key"])
+	assert.Equal(t, dataview.FailureParse, entries[0].Attrs["failure"])
 }

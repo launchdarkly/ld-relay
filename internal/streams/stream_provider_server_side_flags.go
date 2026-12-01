@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/tracing"
 
 	"golang.org/x/sync/singleflight"
@@ -15,9 +16,6 @@ import (
 	"github.com/launchdarkly/ld-relay/v9/config"
 
 	"github.com/launchdarkly/eventsource"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 )
 
 // This is the standard implementation of the /flags stream for old server-side SDKs.
@@ -30,10 +28,12 @@ type serverSideFlagsOnlyStreamProvider struct {
 type serverSideFlagsOnlyEnvStreamProvider struct {
 	server   *eventsource.Server
 	channels []string
+	view     dataview.View
+	logger   *slog.Logger
 }
 
 type serverSideFlagsOnlyEnvStreamRepository struct {
-	store  EnvStoreQueries
+	view   dataview.View
 	logger *slog.Logger
 
 	flightGroup singleflight.Group
@@ -55,29 +55,29 @@ func (s *serverSideFlagsOnlyStreamProvider) HandlerV2(params credential.SDKCrede
 
 func (s *serverSideFlagsOnlyStreamProvider) RegisterV1(
 	params credential.SDKCredential,
-	store EnvStoreQueries,
+	view dataview.View,
 	logger *slog.Logger,
 ) EnvStreamProvider {
 	if _, ok := params.(config.SDKKey); !ok {
 		return nil
 	}
-	repo := &serverSideFlagsOnlyEnvStreamRepository{store: store, logger: logger}
+	repo := &serverSideFlagsOnlyEnvStreamRepository{view: view, logger: logger}
 	s.fdv1Server.Register(params.String(), repo)
-	envStream := &serverSideFlagsOnlyEnvStreamProvider{server: s.fdv1Server, channels: []string{params.String()}}
+	envStream := &serverSideFlagsOnlyEnvStreamProvider{server: s.fdv1Server, channels: []string{params.String()}, view: view, logger: logger}
 	return envStream
 }
 
 func (s *serverSideFlagsOnlyStreamProvider) RegisterV2(
 	params credential.SDKCredential,
-	store EnvStoreQueries,
+	view dataview.View,
 	logger *slog.Logger,
 ) EnvStreamProvider {
 	if _, ok := params.(config.SDKKey); !ok {
 		return nil
 	}
-	repo := &serverSideFlagsOnlyEnvStreamRepository{store: store, logger: logger}
+	repo := &serverSideFlagsOnlyEnvStreamRepository{view: view, logger: logger}
 	s.fdv2Server.Register(params.String(), repo)
-	envStream := &serverSideFlagsOnlyEnvStreamProvider{server: s.fdv2Server, channels: []string{params.String()}}
+	envStream := &serverSideFlagsOnlyEnvStreamProvider{server: s.fdv2Server, channels: []string{params.String()}, view: view, logger: logger}
 	return envStream
 }
 
@@ -88,40 +88,30 @@ func (s *serverSideFlagsOnlyStreamProvider) Close() {
 	})
 }
 
-func (e *serverSideFlagsOnlyEnvStreamProvider) Apply(changeSet subsystems.ChangeSet) {
-	switch changeSet.IntentCode() {
-	case subsystems.IntentTransferFull:
-		e.setBasis(changeSet)
-	case subsystems.IntentTransferChanges:
-		e.applyDelta(changeSet)
+func (e *serverSideFlagsOnlyEnvStreamProvider) Apply(update dataview.Update) {
+	for _, event := range e.makeEvents(update) {
+		e.server.Publish(e.channels, event)
 	}
 }
 
-func (e *serverSideFlagsOnlyEnvStreamProvider) setBasis(changeSet subsystems.ChangeSet) {
-	allData, err := changeSet.Collections()
-	if err != nil {
-		return
+func (e *serverSideFlagsOnlyEnvStreamProvider) makeEvents(update dataview.Update) []eventsource.Event {
+	if update.Intent == dataview.IntentFull {
+		return []eventsource.Event{MakeServerSideFlagsOnlyPutEvent(update.Changes, e.view.Omit)}
 	}
-	e.server.Publish(e.channels, MakeServerSideFlagsOnlyPutEvent(allData))
-}
-
-func (e *serverSideFlagsOnlyEnvStreamProvider) applyDelta(changeSet subsystems.ChangeSet) {
-	allData, err := changeSet.Collections()
-	if err != nil {
-		return
-	}
-	for _, collection := range allData {
-		if collection.Kind != ldstoreimpl.Features() {
+	var events []eventsource.Event
+	for _, change := range update.Changes {
+		if change.Kind != dataview.KindFlag {
 			continue
 		}
-		for _, item := range collection.Items {
-			if item.Item.Item == nil {
-				e.server.Publish(e.channels, MakeServerSideFlagsOnlyDeleteEvent(item.Key, item.Item.Version))
-			} else {
-				e.server.Publish(e.channels, MakeServerSideFlagsOnlyPatchEvent(item.Key, item.Item))
-			}
+		if change.Deleted {
+			events = append(events, MakeServerSideFlagsOnlyDeleteEvent(change.Key, change.Version))
+			continue
+		}
+		if event, ok := MakeServerSideFlagsOnlyPatchEvent(change, e.view.Omit); ok {
+			events = append(events, event)
 		}
 	}
+	return events
 }
 
 func (e *serverSideFlagsOnlyEnvStreamProvider) InvalidateClientSideState() {}
@@ -158,7 +148,7 @@ func (r *serverSideFlagsOnlyEnvStreamRepository) ReplayWithContext(ctx context.C
 
 func (r *serverSideFlagsOnlyEnvStreamRepository) replay(ctx context.Context) chan eventsource.Event {
 	out := make(chan eventsource.Event)
-	if !r.store.IsInitialized() { // See serverSideEnvStreamRepository.Replay
+	if !r.view.Initialized() { // See serverSideEnvStreamRepository.Replay
 		close(out)
 		return out
 	}
@@ -192,19 +182,15 @@ func (r *serverSideFlagsOnlyEnvStreamRepository) replay(ctx context.Context) cha
 
 func (r *serverSideFlagsOnlyEnvStreamRepository) getReplayEvent(ctx context.Context) (eventsource.Event, error) {
 	data, err := tracing.SingleflightDo(ctx, &r.flightGroup, "getReplayEvent", func() (interface{}, error) {
-		if !r.store.IsInitialized() {
+		if !r.view.Initialized() {
 			return nil, nil
 		}
-		snapshot, _, err := r.store.Snapshot()
+		flags, err := r.view.All(dataview.KindFlag)
 		if err != nil {
 			r.logger.Error("error getting all flags", "error", err)
 			return nil, err
 		}
-		flags := snapshot[ldstoreimpl.Features()]
-
-		event := MakeServerSideFlagsOnlyPutEvent(
-			[]ldstoretypes.Collection{{Kind: ldstoreimpl.Features(), Items: removeDeleted(flags)}})
-		return event, nil
+		return MakeServerSideFlagsOnlyPutEvent(flags, r.view.Omit), nil
 	})
 
 	if err != nil {

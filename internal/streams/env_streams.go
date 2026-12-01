@@ -6,20 +6,16 @@ import (
 	"time"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
-
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 )
 
 // EnvStreamUpdates is an interface representing the kinds of updates we can publish to streams. Other
 // components that publish updates to EnvStreams should use this interface rather than the implementation
 // type, both to clarify that they don't need other EnvStreams functionality and to simplify testing.
 type EnvStreamUpdates interface {
-	// Apply accepts a changeSet containing data store modifications (such as flag or segment updates)
-	// and forwards it to all active streams for broadcasting to connected SDK clients. The changeSet
-	// represents atomic changes to be applied to the data store and will be serialized appropriately
-	// for each stream type (server-side vs client-side SDKs).
-	Apply(changeSet subsystems.ChangeSet)
+	// Apply forwards an update to all active streams, which send it to the connected SDK clients.
+	// Each stream type encodes the update in its own format.
+	Apply(update dataview.Update)
 
 	// InvalidateClientSideState signals an update that could affect client-side evaluations, but does
 	// not change any server-side data item. Updating big segment data is such an event, since the
@@ -40,7 +36,7 @@ type EnvStreamUpdates interface {
 // determined by each StreamProvider.
 type EnvStreams struct {
 	streamProviders []StreamProvider
-	storeQueries    EnvStoreQueries
+	view            dataview.View
 	activeStreams   []streamInfo
 	logger          *slog.Logger
 	lock            sync.RWMutex
@@ -53,23 +49,16 @@ type streamInfo struct {
 	envStreamProvider EnvStreamProvider
 }
 
-// EnvStoreQueries is a subset of DataStore methods that are used by EnvStreams to query existing
-// data from the store, for generating "put" events.
-type EnvStoreQueries interface {
-	IsInitialized() bool
-	Snapshot() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error)
-}
-
 // NewEnvStreams creates an instance of EnvStreams.
 func NewEnvStreams(
 	streamProviders []StreamProvider,
-	storeQueries EnvStoreQueries,
+	view dataview.View,
 	heartbeatInterval time.Duration,
 	logger *slog.Logger,
 ) *EnvStreams {
 	es := &EnvStreams{
 		streamProviders: streamProviders,
-		storeQueries:    storeQueries,
+		view:            view,
 		logger:          logger,
 		closeCh:         make(chan struct{}),
 	}
@@ -104,12 +93,12 @@ func (es *EnvStreams) AddCredential(credential credential.SDKCredential) {
 	}
 	scopedCred := credential
 	for _, sp := range es.streamProviders {
-		if esp := sp.RegisterV1(scopedCred, es.storeQueries, es.logger); esp != nil {
+		if esp := sp.RegisterV1(scopedCred, es.view, es.logger); esp != nil {
 			es.lock.Lock()
 			es.activeStreams = append(es.activeStreams, streamInfo{scopedCred, esp})
 			es.lock.Unlock()
 		}
-		if esp := sp.RegisterV2(scopedCred, es.storeQueries, es.logger); esp != nil {
+		if esp := sp.RegisterV2(scopedCred, es.view, es.logger); esp != nil {
 			es.lock.Lock()
 			es.activeStreams = append(es.activeStreams, streamInfo{scopedCred, esp})
 			es.lock.Unlock()
@@ -140,9 +129,10 @@ func (es *EnvStreams) RemoveCredential(credential credential.SDKCredential) {
 	}
 }
 
-func (es *EnvStreams) Apply(changeSet subsystems.ChangeSet) {
+// Apply sends an update to all currently active streams for this environment.
+func (es *EnvStreams) Apply(update dataview.Update) {
 	for _, esp := range es.getEnvStreamProviders() {
-		esp.Apply(changeSet)
+		esp.Apply(update)
 	}
 }
 

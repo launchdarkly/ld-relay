@@ -14,7 +14,7 @@ import (
 	"github.com/launchdarkly/ld-relay/v9/internal/sharedtest/testclient"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
-	"github.com/launchdarkly/ld-relay/v9/internal/datadestination"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/util"
 
 	"github.com/launchdarkly/ld-relay/v9/config"
@@ -75,7 +75,7 @@ type eventRelayTestOptions struct {
 type eventRelayTestParams struct {
 	dispatcher  *EventDispatcher
 	requestsCh  <-chan httphelpers.HTTPRequestInfo
-	wrapper     *datadestination.DataDestinationWrapper
+	view        dataview.View
 	changeSetCh chan subsystems.ChangeSet
 }
 
@@ -106,7 +106,7 @@ func eventRelayTestWithOptions(
 		}
 		eventsConfig.EventsURI, _ = configtypes.NewOptURLAbsoluteFromString(server.URL)
 
-		wrapper, changeSetCh := makeDataDestinationWrapper()
+		view, changeSetCh := makeTestView(t)
 
 		dispatcher := NewEventDispatcher(
 			testEnv.Config.SDKKey,
@@ -115,7 +115,7 @@ func eventRelayTestWithOptions(
 			slog.Default(),
 			eventsConfig,
 			httpConfig,
-			wrapper,
+			view,
 			opts.eventQueueCleanupInterval,
 			nil,
 		)
@@ -124,7 +124,7 @@ func eventRelayTestWithOptions(
 		p := eventRelayTestParams{
 			dispatcher:  dispatcher,
 			requestsCh:  requestsCh,
-			wrapper:     wrapper,
+			view:        view,
 			changeSetCh: changeSetCh,
 		}
 		fn(p)
@@ -394,11 +394,22 @@ func headersWithEventSchema(schemaVersion int) http.Header {
 	return headers
 }
 
-func makeDataDestinationWrapper() (*datadestination.DataDestinationWrapper, chan subsystems.ChangeSet) {
+// makeTestView returns a view of a store that holds the test data, and a channel that changes the
+// store.
+func makeTestView(t *testing.T) (dataview.View, chan subsystems.ChangeSet) {
 	fakeStore := testclient.NewFakeStore(st.AllData)
-	wrapper := datadestination.NewDataDesinationWrapper(fakeStore)
 	c := make(chan subsystems.ChangeSet)
-	wrapper.SetDataSystemPieces(fakeStore, c)
-
-	return wrapper, c
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for changeSet := range c {
+			fakeStore.Apply(changeSet)
+		}
+	}()
+	t.Cleanup(func() {
+		close(c)
+		<-done
+	})
+	return dataview.FromSDKStore(func() subsystems.ReadOnlyDataStore { return fakeStore },
+		func(dataview.Item, dataview.Failure, error) {}), c
 }

@@ -17,6 +17,7 @@ The Relay Proxy can export metrics via [OpenTelemetry Protocol (OTLP)](https://o
 | `launchdarkly.relay.events.failed` | Counter | `{event}` | The cumulative number of events that could not be delivered after all retries. |
 | `launchdarkly.relay.events.dropped` | Counter | `{event}` | The cumulative number of events dropped due to capacity overflow. |
 | `launchdarkly.relay.events.pending` | Gauge | `{event}` | The current number of events buffered in the queue. |
+| `launchdarkly.relay.objects.omitted` | Counter | `{object}` | The cumulative number of times Relay left a flag or segment out of a response because it could not encode or parse the object. Relay serves the other objects. Each response that leaves an object out adds one, so a single bad object can add many. The `launchdarkly.relay.object.kind` attribute is `flag` or `segment`, and `launchdarkly.relay.object.failure` is `encode` or `parse`. Above zero, some SDKs do not get the full data set. |
 
 ### Initialization-delivery limiter metrics
 

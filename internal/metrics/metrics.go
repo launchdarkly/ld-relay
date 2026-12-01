@@ -325,6 +325,14 @@ func (em *EnvironmentManager) NewEventMetricsRecorder(instruments *Instruments) 
 	}
 }
 
+// NewObjectMetricsRecorder returns the recorder for the objects that this environment's serving
+// code leaves out of responses.
+func (em *EnvironmentManager) NewObjectMetricsRecorder(instruments *Instruments) *ObjectMetricsRecorder {
+	envKVsCopy := make([]attribute.KeyValue, len(em.envKVs))
+	copy(envKVsCopy, em.envKVs)
+	return &ObjectMetricsRecorder{instruments: instruments, envKVs: envKVsCopy}
+}
+
 // FlushEventsExporter is used in testing to trigger the collector to post data to the event publisher.
 func (em *EnvironmentManager) FlushEventsExporter() {
 	if em.collector != nil {
