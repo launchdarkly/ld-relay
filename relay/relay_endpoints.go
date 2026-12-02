@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"github.com/launchdarkly/ld-relay/v9/internal/basictypes"
 	"github.com/launchdarkly/ld-relay/v9/internal/browser"
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/logging"
 	"github.com/launchdarkly/ld-relay/v9/internal/middleware"
 	"github.com/launchdarkly/ld-relay/v9/internal/relayenv"
@@ -33,8 +35,6 @@ import (
 	ldevents "github.com/launchdarkly/go-sdk-events/v3"
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldmodel"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 
 	"github.com/gorilla/mux"
 	"go.opentelemetry.io/otel/codes"
@@ -275,7 +275,7 @@ func buildServerSidePollPayload(
 	basis string,
 ) (pollResult, error) {
 	_, storeSpan := tr.Start(ctx, tracing.SpanStoreSnapshot)
-	collection, selector, err := env.GetStore().Snapshot()
+	snapshot, err := env.GetView().Snapshot()
 	if err != nil {
 		storeSpan.RecordError(err)
 		storeSpan.SetStatus(codes.Error, err.Error())
@@ -285,7 +285,9 @@ func buildServerSidePollPayload(
 	if err != nil {
 		env.GetLogger().Error("error reading feature store", "error", err)
 		return pollResult{}, err
-	} else if collection == nil || !selector.IsDefined() {
+	}
+	selector := snapshot.Selector
+	if !selector.Defined() {
 		err := errors.New("snapshot selector is not defined; no data to return")
 		env.GetLogger().Error(err.Error())
 		return pollResult{}, err
@@ -295,58 +297,26 @@ func buildServerSidePollPayload(
 	defer span.End()
 
 	payloadWriter := newFDv2PayloadWriter()
+	upToDate := basis != "" && selector.State == basis
 
-	if selector.IsDefined() && basis != "" && selector.State() == basis {
+	if upToDate {
 		payloadWriter.writeServerIntent(subsystems.Payload{
-			ID:     selector.State(),
-			Target: selector.Version(),
+			ID:     selector.State,
+			Target: selector.Version,
 			Code:   subsystems.IntentNone,
 			Reason: "up-to-date",
 		})
 	} else {
 		payloadWriter.writeServerIntent(subsystems.Payload{
-			ID:     selector.State(),
-			Target: selector.Version(),
+			ID:     selector.State,
+			Target: selector.Version,
 			Code:   subsystems.IntentTransferFull,
 			Reason: "cant-catchup",
 		})
-		for kind, keyedItems := range collection {
-			for _, keyedItem := range keyedItems {
-				if keyedItem.Item.Item == nil {
-					continue // this should not happen, but just in case
-				}
-				switch kind {
-				case ldstoreimpl.Features():
-					if flag, ok := keyedItem.Item.Item.(*ldmodel.FeatureFlag); ok {
-						objectWriter := payloadWriter.beginPutObject(keyedItem.Item.Version, subsystems.FlagKind, keyedItem.Key)
-						ldmodel.MarshalFeatureFlagToJSONWriter(*flag, objectWriter)
-						payloadWriter.endPutObject()
-					} else {
-						err := errors.New("error casting keyed item to feature flag")
-						env.GetLogger().Error(err.Error())
-						span.RecordError(err)
-						span.SetStatus(codes.Error, err.Error())
-						return pollResult{}, err
-					}
-				case ldstoreimpl.Segments():
-					if segment, ok := keyedItem.Item.Item.(*ldmodel.Segment); ok {
-						objectWriter := payloadWriter.beginPutObject(keyedItem.Item.Version, subsystems.SegmentKind, keyedItem.Key)
-						ldmodel.MarshalSegmentToJSONWriter(*segment, objectWriter)
-						payloadWriter.endPutObject()
-					} else {
-						err := errors.New("error casting keyed item to feature segment")
-						env.GetLogger().Error(err.Error())
-						span.RecordError(err)
-						span.SetStatus(codes.Error, err.Error())
-						return pollResult{}, err
-					}
-				default:
-					err := errors.New("unexpected data kind in store snapshot")
-					env.GetLogger().Error(err.Error(), "kind", kind)
-					span.RecordError(err)
-					span.SetStatus(codes.Error, err.Error())
-					return pollResult{}, err
-				}
+		for _, items := range [][]dataview.Item{snapshot.Flags, snapshot.Segments} {
+			for _, item := range items {
+				payloadWriter.beginPutObject(item.Version, subsystems.ObjectKind(item.Kind), item.Key).Raw(item.Object.Bytes())
+				payloadWriter.endPutObject()
 			}
 		}
 		payloadWriter.writePayloadTransferred(selector)
@@ -365,8 +335,8 @@ func buildServerSidePollPayload(
 	)
 	return pollResult{
 		data:     data,
-		etag:     selector.State(),
-		upToDate: selector.IsDefined() && basis != "" && selector.State() == basis,
+		etag:     selector.State,
+		upToDate: upToDate,
 	}, nil
 }
 
@@ -381,7 +351,7 @@ func pollEvalHandlerV2Shared(w http.ResponseWriter, req *http.Request, maxBodySi
 	clientCtx := middleware.GetEnvContextInfo(req.Context())
 	tr := tracing.Tracer()
 	client := clientCtx.Env.GetClient()
-	store := clientCtx.Env.GetStore()
+	view := clientCtx.Env.GetView()
 	logger := clientCtx.Env.GetLogger()
 
 	sdkKind := sdkKindFromCredential(clientCtx.Credential)
@@ -394,7 +364,7 @@ func pollEvalHandlerV2Shared(w http.ResponseWriter, req *http.Request, maxBodySi
 	withReasons := req.URL.Query().Get("withReasons") == "true"
 
 	if !client.Initialized() {
-		if store.IsInitialized() {
+		if view.Initialized() {
 			logger.Warn("called before client initialization; using last known values from feature store")
 		} else {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -411,7 +381,7 @@ func pollEvalHandlerV2Shared(w http.ResponseWriter, req *http.Request, maxBodySi
 	}
 
 	_, storeSpan := tr.Start(req.Context(), tracing.SpanStoreSnapshot)
-	collection, selector, err := store.Snapshot()
+	snapshot, err := view.Snapshot()
 	if err != nil {
 		storeSpan.RecordError(err)
 		storeSpan.SetStatus(codes.Error, err.Error())
@@ -422,7 +392,9 @@ func pollEvalHandlerV2Shared(w http.ResponseWriter, req *http.Request, maxBodySi
 		logger.Error("error reading feature store", "error", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
-	} else if collection == nil || !selector.IsDefined() {
+	}
+	selector := snapshot.Selector
+	if !selector.Defined() {
 		logger.Error("snapshot selector is not defined; no data to return")
 		w.WriteHeader(http.StatusInternalServerError)
 		return
@@ -431,7 +403,7 @@ func pollEvalHandlerV2Shared(w http.ResponseWriter, req *http.Request, maxBodySi
 	flagEvalKind := subsystems.ObjectKind("flag-eval")
 
 	basis := req.URL.Query().Get("basis")
-	upToDate := selector.IsDefined() && basis != "" && selector.State() == basis
+	upToDate := basis != "" && selector.State == basis
 
 	if !upToDate {
 		// This is a full-basis delivery: the evaluation and the serialization are the
@@ -448,16 +420,8 @@ func pollEvalHandlerV2Shared(w http.ResponseWriter, req *http.Request, maxBodySi
 	if !upToDate {
 		evaluator := clientCtx.Env.GetEvaluator()
 
-		var allItems []ldstoretypes.KeyedItemDescriptor
-		for kind, keyedItems := range collection {
-			if kind == ldstoreimpl.Features() {
-				allItems = keyedItems
-				break
-			}
-		}
-
 		_, evalSpan := tr.Start(req.Context(), tracing.SpanEvaluateFlags)
-		evalResults = evaluateFlags(evaluator, allItems, sdkKind, ldContext)
+		evalResults = evaluateFlags(evaluator, snapshot.Flags, sdkKind, ldContext, logger)
 		evalSpan.SetAttributes(tracing.FlagCountKey.Int(len(evalResults)))
 		evalSpan.End()
 	}
@@ -470,15 +434,15 @@ func pollEvalHandlerV2Shared(w http.ResponseWriter, req *http.Request, maxBodySi
 
 		if upToDate {
 			payloadWriter.writeServerIntent(subsystems.Payload{
-				ID:     selector.State(),
-				Target: selector.Version(),
+				ID:     selector.State,
+				Target: selector.Version,
 				Code:   subsystems.IntentNone,
 				Reason: "up-to-date",
 			})
 		} else {
 			payloadWriter.writeServerIntent(subsystems.Payload{
-				ID:     selector.State(),
-				Target: selector.Version(),
+				ID:     selector.State,
+				Target: selector.Version,
 				Code:   subsystems.IntentTransferFull,
 				Reason: "cant-catchup",
 			})
@@ -525,7 +489,7 @@ func pollEvalHandlerV2Shared(w http.ResponseWriter, req *http.Request, maxBodySi
 	}
 
 	traceWriteResponse(tr, req, func() (int, error) {
-		return writeCacheableJSONResponse(w, req, 0, jsonData, selector.State())
+		return writeCacheableJSONResponse(w, req, 0, jsonData, selector.State)
 	})
 }
 
@@ -558,7 +522,7 @@ func pollAllFlagsHandler(w http.ResponseWriter, req *http.Request) {
 // request) and returned as a plain error that every sharing request maps to a 500.
 func buildAllFlagsPayload(ctx context.Context, tr trace.Tracer, env relayenv.EnvContext) (pollResult, error) {
 	_, storeSpan := tr.Start(ctx, tracing.SpanStoreGetAll)
-	data, err := env.GetStore().GetAll(ldstoreimpl.Features())
+	flags, err := env.GetView().All(dataview.KindFlag)
 	if err != nil {
 		storeSpan.RecordError(err)
 		storeSpan.SetStatus(codes.Error, err.Error())
@@ -573,16 +537,18 @@ func buildAllFlagsPayload(ctx context.Context, tr trace.Tracer, env relayenv.Env
 	_, span := tr.Start(ctx, tracing.SpanSerializePayload)
 	defer span.End()
 
-	respData, flagCount := serializeFlagsAsMap(data)
+	w := jwriter.NewWriter()
+	writeItemsAsMap(&w, flags)
+	respData := w.Bytes()
 	// Compute an overall Etag for the data set by hashing flag keys and versions
-	hash := sha1.New()                                                         //nolint:gosec // just used for insecure hashing
-	sort.Slice(data, func(i, j int) bool { return data[i].Key < data[j].Key }) // makes the hash deterministic
-	for _, item := range data {
-		_, _ = io.WriteString(hash, fmt.Sprintf("%s:%d", item.Key, item.Item.Version))
+	hash := sha1.New()                                                            //nolint:gosec // just used for insecure hashing
+	sort.Slice(flags, func(i, j int) bool { return flags[i].Key < flags[j].Key }) // makes the hash deterministic
+	for _, item := range flags {
+		_, _ = io.WriteString(hash, fmt.Sprintf("%s:%d", item.Key, item.Version))
 	}
 	etag := hex.EncodeToString(hash.Sum(nil))[:15]
 	span.SetAttributes(
-		tracing.FlagCountKey.Int(flagCount),
+		tracing.FlagCountKey.Int(len(flags)),
 		tracing.PayloadSizeKey.Int(len(respData)),
 	)
 	return pollResult{data: respData, etag: etag}, nil
@@ -590,12 +556,12 @@ func buildAllFlagsPayload(ctx context.Context, tr trace.Tracer, env relayenv.Env
 
 // PHP SDK polling endpoint for a flag: app.ld.com/sdk/flags/{key}
 func pollFlagHandler(w http.ResponseWriter, req *http.Request) {
-	pollFlagOrSegment(middleware.GetEnvContextInfo(req.Context()).Env, ldstoreimpl.Features())(w, req)
+	pollFlagOrSegment(middleware.GetEnvContextInfo(req.Context()).Env, dataview.KindFlag)(w, req)
 }
 
 // PHP SDK polling endpoint for a segment: app.ld.com/sdk/segments/{key}
 func pollSegmentHandler(w http.ResponseWriter, req *http.Request) {
-	pollFlagOrSegment(middleware.GetEnvContextInfo(req.Context()).Env, ldstoreimpl.Segments())(w, req)
+	pollFlagOrSegment(middleware.GetEnvContextInfo(req.Context()).Env, dataview.KindSegment)(w, req)
 }
 
 // Event-recorder endpoints:
@@ -662,17 +628,23 @@ type flagEvalResult struct {
 }
 
 // evaluateFlags evaluates all flags visible to the given SDK kind against the context.
-// It filters flags by ClientSideAvailability and collects prerequisites.
+// It filters flags by ClientSideAvailability and collects prerequisites. A flag that does not
+// parse is logged and left out, and the other flags are still evaluated.
 func evaluateFlags(
 	evaluator ldeval.Evaluator,
-	items []ldstoretypes.KeyedItemDescriptor,
+	items []dataview.Item,
 	sdkKind basictypes.SDKKind,
 	ldContext ldcontext.Context,
+	logger *slog.Logger,
 ) []flagEvalResult {
 	var results []flagEvalResult
 	for _, item := range items {
-		flag, ok := item.Item.Item.(*ldmodel.FeatureFlag)
-		if !ok || flag == nil {
+		flag, err := item.Flag()
+		if err != nil {
+			logger.Error("cannot parse flag for evaluation; leaving it out", "key", item.Key, "error", err)
+			continue
+		}
+		if flag == nil {
 			continue
 		}
 
@@ -719,7 +691,7 @@ func evaluateAllShared(w http.ResponseWriter, req *http.Request, sdkKind basicty
 	clientCtx := middleware.GetEnvContextInfo(req.Context())
 	tr := tracing.Tracer()
 	client := clientCtx.Env.GetClient()
-	store := clientCtx.Env.GetStore()
+	view := clientCtx.Env.GetView()
 	logger := clientCtx.Env.GetLogger()
 
 	ldContext, ok := getClientSideContextProperties(clientCtx.Env, sdkKind, maxBodySize, req, w)
@@ -732,7 +704,7 @@ func evaluateAllShared(w http.ResponseWriter, req *http.Request, sdkKind basicty
 	w.Header().Set("Content-Type", "application/json")
 
 	if !client.Initialized() {
-		if store.IsInitialized() {
+		if view.Initialized() {
 			logger.Warn("called before client initialization; using last known values from feature store")
 		} else {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -751,7 +723,7 @@ func evaluateAllShared(w http.ResponseWriter, req *http.Request, sdkKind basicty
 	logger.Debug("application requested client-side flags", "sdkKind", sdkKind, "contextKey", ldContext.Key())
 
 	_, storeSpan := tr.Start(req.Context(), tracing.SpanStoreGetAll)
-	items, err := store.GetAll(ldstoreimpl.Features())
+	items, err := view.All(dataview.KindFlag)
 	if err != nil {
 		storeSpan.RecordError(err)
 		storeSpan.SetStatus(codes.Error, err.Error())
@@ -768,7 +740,7 @@ func evaluateAllShared(w http.ResponseWriter, req *http.Request, sdkKind basicty
 	evaluator := clientCtx.Env.GetEvaluator()
 
 	_, evalSpan := tr.Start(req.Context(), tracing.SpanEvaluateFlags)
-	evalResults := evaluateFlags(evaluator, items, sdkKind, ldContext)
+	evalResults := evaluateFlags(evaluator, items, sdkKind, ldContext, logger)
 	evalSpan.SetAttributes(tracing.FlagCountKey.Int(len(evalResults)))
 	evalSpan.End()
 
@@ -809,14 +781,14 @@ func evaluateAllShared(w http.ResponseWriter, req *http.Request, sdkKind basicty
 	})
 }
 
-func pollFlagOrSegment(clientContext relayenv.EnvContext, kind ldstoretypes.DataKind) func(http.ResponseWriter, *http.Request) {
+func pollFlagOrSegment(clientContext relayenv.EnvContext, kind dataview.Kind) func(http.ResponseWriter, *http.Request) {
 	return func(w http.ResponseWriter, req *http.Request) {
 		key := mux.Vars(req)["key"]
 		tr := tracing.Tracer()
 
 		_, storeSpan := tr.Start(req.Context(), tracing.SpanStoreGet)
 		storeSpan.SetAttributes(tracing.StoreKeyKey.String(util.SanitizeUTF8(key)))
-		item, err := clientContext.GetStore().Get(kind, key)
+		item, found, err := clientContext.GetView().Get(kind, key)
 		if err != nil {
 			storeSpan.RecordError(err)
 			storeSpan.SetStatus(codes.Error, err.Error())
@@ -828,28 +800,15 @@ func pollFlagOrSegment(clientContext relayenv.EnvContext, kind ldstoretypes.Data
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		if item.Item == nil {
+		if !found {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 
-		bytes, ok := func() ([]byte, bool) {
-			_, span := tr.Start(req.Context(), tracing.SpanSerializePayload)
-			defer span.End()
-			data, err := json.Marshal(item.Item)
-			if err != nil {
-				span.RecordError(err)
-				span.SetStatus(codes.Error, err.Error())
-				clientContext.GetLogger().Error("error marshaling JSON", "error", err)
-				w.WriteHeader(http.StatusInternalServerError)
-				return nil, false
-			}
-			span.SetAttributes(tracing.PayloadSizeKey.Int(len(data)))
-			return data, true
-		}()
-		if !ok {
-			return
-		}
+		_, span := tr.Start(req.Context(), tracing.SpanSerializePayload)
+		bytes := item.Object.Bytes()
+		span.SetAttributes(tracing.PayloadSizeKey.Int(len(bytes)))
+		span.End()
 
 		traceWriteResponse(tr, req, func() (int, error) {
 			return writeCacheableJSONResponse(w, req, clientContext.GetTTL(), bytes, strconv.Itoa(item.Version))
@@ -924,19 +883,12 @@ func formatEtag(etagValue string) string {
 	return fmt.Sprintf("W/\"%s\"", etagValue)
 }
 
-// serializeFlagsAsMap writes the flags in coll as a JSON object keyed by flag key, and reports
-// how many it wrote. GetAll is contractually required to include placeholders for deleted items,
-// which have no flag to serialize, so the count is not len(coll).
-func serializeFlagsAsMap(coll []ldstoretypes.KeyedItemDescriptor) ([]byte, int) {
-	w := jwriter.NewWriter()
+// writeItemsAsMap writes the items as a JSON object keyed by item key. Each value is the item's
+// JSON as the view holds it, so nothing is parsed or encoded again.
+func writeItemsAsMap(w *jwriter.Writer, items []dataview.Item) {
 	obj := w.Object()
-	count := 0
-	for _, item := range coll {
-		if item.Item.Item != nil {
-			ldmodel.MarshalFeatureFlagToJSONWriter(*item.Item.Item.(*ldmodel.FeatureFlag), obj.Name(item.Key))
-			count++
-		}
+	for _, item := range items {
+		obj.Name(item.Key).Raw(item.Object.Bytes())
 	}
 	obj.End()
-	return w.Bytes(), count
 }

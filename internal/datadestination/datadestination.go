@@ -5,6 +5,7 @@ import (
 
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
 
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/streams"
 )
 
@@ -46,8 +47,12 @@ func (d *DataDestinationWrapper) SetDataSystemPieces(ro subsystems.ReadOnlyDataS
 			if !canReceiveUpdates {
 				continue
 			}
-
-			d.updates.Apply(changeSet)
+			// The SDK types stop here. The serving code receives only relay's own Update.
+			update, ok := dataview.UpdateFromChangeSet(changeSet)
+			if !ok {
+				continue
+			}
+			d.updates.Apply(update)
 		}
 	}()
 }

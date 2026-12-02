@@ -318,8 +318,7 @@ func TestRelayUninitializedEnvironment(t *testing.T) {
 
 		env, _ := relay.getEnvironment(problemEnv.Config.SDKKey)
 		assert.NotNil(t, env)
-		store := env.GetStore()
-		assert.NotNil(t, store)
+		assert.NotNil(t, env.GetView())
 
 		req1 := st.MakeSDKStreamEndpointRequest("", basictypes.ServerSideStream, problemEnv, "", 0)
 		resp1 := st.WithStreamRequest(t, req1, router, func(ch <-chan eventsource.Event) { <-ch })

@@ -3,11 +3,14 @@ package relay
 import (
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"testing"
 	"time"
 
+	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 
 	c "github.com/launchdarkly/ld-relay/v9/config"
 	st "github.com/launchdarkly/ld-relay/v9/internal/sharedtest"
@@ -148,8 +151,11 @@ func doStreamRequestExpectingError(req *http.Request, handler http.Handler) *htt
 func TestEndpointsStreamingServerSide(t *testing.T) {
 	env := st.EnvMain
 	sdkKey := env.Config.SDKKey
-	expectedAllData := []byte(streams.MakeServerSidePutEvent(st.AllData).Data())
-	expectedFlagsData := []byte(streams.MakeServerSideFlagsOnlyPutEvent(st.AllData).Data())
+	allData := allDataItems(t)
+	allPut := streams.MakeServerSidePutEvent(allData)
+	flagsPut := streams.MakeServerSideFlagsOnlyPutEvent(allData)
+	expectedAllData := []byte(allPut.Data())
+	expectedFlagsData := []byte(flagsPut.Data())
 
 	specs := []streamEndpointTestParams{
 		{endpointTestParams{"flags stream", "GET", "/flags", nil, sdkKey, 200, st.ExpectNoBody()}, "put", expectedFlagsData},
@@ -260,4 +266,13 @@ func TestEndpointsStreamingJSClient(t *testing.T) {
 			})
 		}
 	})
+}
+
+// allDataItems returns the standard test data as the view of an SDK store presents it.
+func allDataItems(t *testing.T) []dataview.Item {
+	t.Helper()
+	store := testclient.NewFakeStore(st.AllData)
+	snapshot, err := dataview.FromSDKStore(func() subsystems.ReadOnlyDataStore { return store }, slog.Default()).Snapshot()
+	require.NoError(t, err)
+	return append(snapshot.Flags, snapshot.Segments...)
 }

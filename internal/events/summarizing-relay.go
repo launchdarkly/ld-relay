@@ -11,7 +11,7 @@ import (
 	"github.com/launchdarkly/go-server-sdk/v7/ldcomponents"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
-	"github.com/launchdarkly/ld-relay/v9/internal/datadestination"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/logging"
 
 	c "github.com/launchdarkly/ld-relay/v9/config"
@@ -37,7 +37,7 @@ type eventSummarizingRelay struct {
 	authKey      credential.SDKCredential
 	httpClient   *http.Client
 	baseHeaders  http.Header
-	wrapper      *datadestination.DataDestinationWrapper
+	view         dataview.View
 	eventsConfig ldevents.EventsConfiguration
 	baseURI      string
 	remotePath   string
@@ -63,7 +63,7 @@ func newEventSummarizingRelay(
 	config c.EventsConfig,
 	httpConfig httpconfig.HTTPConfig,
 	credential credential.SDKCredential,
-	wrapper *datadestination.DataDestinationWrapper,
+	view dataview.View,
 	logger *slog.Logger,
 	remotePath string,
 	eventQueueCleanupInterval time.Duration,
@@ -87,7 +87,7 @@ func newEventSummarizingRelay(
 		authKey:      credential,
 		httpClient:   httpConfig.SDKHTTPConfig.CreateHTTPClient(),
 		baseHeaders:  baseHeaders,
-		wrapper:      wrapper,
+		view:         view,
 		eventsConfig: eventsConfig,
 		baseURI:      getEventsURI(config),
 		remotePath:   remotePath,
@@ -128,7 +128,9 @@ func (er *eventSummarizingRelay) enqueue(metadata EventPayloadMetadata, rawEvent
 			er.logger.Error("error in event processing, event was discarded", "error", err)
 			continue
 		}
-		_ = er.dispatchEvent(queue.eventProcessor, oldEvent, rawEvent, metadata.SchemaVersion)
+		if err := er.dispatchEvent(queue.eventProcessor, oldEvent, rawEvent, metadata.SchemaVersion); err != nil {
+			er.logger.Error("error in event processing, event was discarded", "error", err)
+		}
 	}
 }
 
@@ -165,7 +167,7 @@ func (er *eventSummarizingRelay) dispatchEvent(
 ) error {
 	switch e := oldEvent.(type) {
 	case oldevents.FeatureEvent:
-		evalData, err := oldevents.TranslateFeatureEvent(e, schemaVersion, er.wrapper.GetReadOnlyStore())
+		evalData, err := oldevents.TranslateFeatureEvent(e, schemaVersion, er.view)
 		if err != nil {
 			return err
 		}

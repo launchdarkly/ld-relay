@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/streams"
 
 	"github.com/launchdarkly/eventsource"
@@ -27,10 +28,10 @@ func TestFDv2PayloadWriterFullTransferMatchesEncodingJSON(t *testing.T) {
 	flag := ldbuilders.NewFlagBuilder("flag-key-<&>").Version(3).On(true).
 		SingleVariation(ldvalue.String("value")).Build()
 	segment := ldbuilders.NewSegmentBuilder("segment-key").Version(5).Included("user1").Build()
-	selector := subsystems.NewSelector("state-1", 42)
+	selector := dataview.Selector{State: "state-1", Version: 42}
 	intent := subsystems.Payload{
-		ID:     selector.State(),
-		Target: selector.Version(),
+		ID:     selector.State,
+		Target: selector.Version,
 		Code:   subsystems.IntentTransferFull,
 		Reason: "cant-catchup",
 	}
@@ -66,7 +67,7 @@ func TestFDv2PayloadWriterFullTransferMatchesEncodingJSON(t *testing.T) {
 			Key:     segment.Key,
 			Object:  segmentJSONWriter.Bytes(),
 		}},
-		{Event: "payload-transferred", EventData: selector},
+		{Event: "payload-transferred", EventData: subsystems.NewSelector(selector.State, selector.Version)},
 	}})
 	require.NoError(t, err)
 
@@ -74,10 +75,10 @@ func TestFDv2PayloadWriterFullTransferMatchesEncodingJSON(t *testing.T) {
 }
 
 func TestFDv2PayloadWriterUpToDateMatchesEncodingJSON(t *testing.T) {
-	selector := subsystems.NewSelector("state-1", 42)
+	selector := dataview.Selector{State: "state-1", Version: 42}
 	intent := subsystems.Payload{
-		ID:     selector.State(),
-		Target: selector.Version(),
+		ID:     selector.State,
+		Target: selector.Version,
 		Code:   subsystems.IntentNone,
 		Reason: "up-to-date",
 	}
@@ -108,12 +109,12 @@ func TestFDv2PayloadWriterFullTransferMatchesStreamingEncoders(t *testing.T) {
 	flag := ldbuilders.NewFlagBuilder("flag-key").Version(3).On(true).
 		SingleVariation(ldvalue.String("value")).Build()
 	segment := ldbuilders.NewSegmentBuilder("segment-key").Version(5).Included("user1").Build()
-	selector := subsystems.NewSelector("state-1", 42)
+	selector := dataview.Selector{State: "state-1", Version: 42}
 
 	payloadWriter := newFDv2PayloadWriter()
 	payloadWriter.writeServerIntent(subsystems.Payload{
-		ID:     selector.State(),
-		Target: selector.Version(),
+		ID:     selector.State,
+		Target: selector.Version,
 		Code:   subsystems.IntentTransferFull,
 		Reason: "cant-catchup",
 	})
@@ -131,20 +132,18 @@ func TestFDv2PayloadWriterFullTransferMatchesStreamingEncoders(t *testing.T) {
 	ldmodel.MarshalFeatureFlagToJSONWriter(flag, &flagJSONWriter)
 	segmentJSONWriter := jwriter.NewWriter()
 	ldmodel.MarshalSegmentToJSONWriter(segment, &segmentJSONWriter)
-	streamEvents := streams.MakeEventsForSetBasis([]subsystems.Change{
+	streamEvents := streams.MakeEventsForSetBasis([]dataview.Item{
 		{
-			Action:  subsystems.ChangeTypePut,
-			Kind:    subsystems.FlagKind,
+			Kind:    dataview.KindFlag,
 			Key:     flag.Key,
 			Version: flag.Version,
-			Object:  flagJSONWriter.Bytes(),
+			Object:  dataview.NewJSONObject(dataview.KindFlag, flagJSONWriter.Bytes()),
 		},
 		{
-			Action:  subsystems.ChangeTypePut,
-			Kind:    subsystems.SegmentKind,
+			Kind:    dataview.KindSegment,
 			Key:     segment.Key,
 			Version: segment.Version,
-			Object:  segmentJSONWriter.Bytes(),
+			Object:  dataview.NewJSONObject(dataview.KindSegment, segmentJSONWriter.Bytes()),
 		},
 	}, selector)
 
@@ -152,12 +151,12 @@ func TestFDv2PayloadWriterFullTransferMatchesStreamingEncoders(t *testing.T) {
 }
 
 func TestFDv2PayloadWriterUpToDateMatchesStreamingEncoders(t *testing.T) {
-	selector := subsystems.NewSelector("state-1", 42)
+	selector := dataview.Selector{State: "state-1", Version: 42}
 
 	payloadWriter := newFDv2PayloadWriter()
 	payloadWriter.writeServerIntent(subsystems.Payload{
-		ID:     selector.State(),
-		Target: selector.Version(),
+		ID:     selector.State,
+		Target: selector.Version,
 		Code:   subsystems.IntentNone,
 		Reason: "up-to-date",
 	})

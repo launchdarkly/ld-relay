@@ -1,7 +1,6 @@
 package dataview
 
 import (
-	"fmt"
 	"sync"
 
 	"github.com/launchdarkly/go-jsonstream/v3/jwriter"
@@ -23,8 +22,8 @@ type jsonObject struct {
 	err    error
 }
 
-func (o *jsonObject) Bytes() ([]byte, error) {
-	return o.raw, nil
+func (o *jsonObject) Bytes() []byte {
+	return o.raw
 }
 
 func (o *jsonObject) Item() (any, error) {
@@ -46,38 +45,38 @@ func (o *jsonObject) Item() (any, error) {
 }
 
 // newModelObject returns an Object for a model that is already parsed. It serializes the model
-// when a caller first asks for the JSON, and keeps the result.
-func newModelObject(model any) Object {
-	return &modelObject{model: model}
+// when a caller first asks for the JSON, and keeps the result. The boolean is false if the model
+// is not an *ldmodel.FeatureFlag or an *ldmodel.Segment.
+func newModelObject(model any) (Object, bool) {
+	var encode func(w *jwriter.Writer)
+	switch typed := model.(type) {
+	case *ldmodel.FeatureFlag:
+		encode = func(w *jwriter.Writer) { ldmodel.MarshalFeatureFlagToJSONWriter(*typed, w) }
+	case *ldmodel.Segment:
+		encode = func(w *jwriter.Writer) { ldmodel.MarshalSegmentToJSONWriter(*typed, w) }
+	default:
+		return nil, false
+	}
+	return &modelObject{model: model, encode: encode}, true
 }
 
 type modelObject struct {
-	model any
+	model  any
+	encode func(w *jwriter.Writer)
 
 	once sync.Once
 	raw  []byte
-	err  error
 }
 
-func (o *modelObject) Bytes() ([]byte, error) {
+// Bytes cannot fail. The writer writes to memory, so it has no destination that can fail, and
+// the model encoders do not record errors.
+func (o *modelObject) Bytes() []byte {
 	o.once.Do(func() {
 		w := jwriter.NewWriter()
-		switch typed := o.model.(type) {
-		case *ldmodel.FeatureFlag:
-			ldmodel.MarshalFeatureFlagToJSONWriter(*typed, &w)
-		case *ldmodel.Segment:
-			ldmodel.MarshalSegmentToJSONWriter(*typed, &w)
-		default:
-			o.err = fmt.Errorf("cannot encode an object of type %T", o.model)
-			return
-		}
-		if err := w.Error(); err != nil {
-			o.err = fmt.Errorf("cannot encode object: %w", err)
-			return
-		}
+		o.encode(&w)
 		o.raw = w.Bytes()
 	})
-	return o.raw, o.err
+	return o.raw
 }
 
 func (o *modelObject) Item() (any, error) {

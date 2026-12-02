@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
+	"github.com/launchdarkly/ld-relay/v9/internal/relayenv"
 
 	"github.com/launchdarkly/ld-relay/v9/config"
 	"github.com/launchdarkly/ld-relay/v9/internal/envfactory"
@@ -20,6 +22,7 @@ import (
 	"github.com/launchdarkly/go-configtypes"
 	"github.com/launchdarkly/go-sdk-common/v3/ldlogtest"
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldbuilders"
+	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldmodel"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 	helpers "github.com/launchdarkly/go-test-helpers/v3"
@@ -122,15 +125,13 @@ func TestOfflineModeInit(t *testing.T) {
 		p.assertEnvLookup(env1, testFileDataEnv1.Params)
 		assertEnvProps(t, testFileDataEnv1.Params, env1)
 
-		flags1, _ := env1.GetStore().GetAll(ldstoreimpl.Features())
-		assert.Equal(t, testFileDataEnv1.SDKData[0].Items, flags1)
+		assert.Equal(t, flagsInDescriptors(testFileDataEnv1.SDKData[0].Items), flagsInView(t, env1))
 
 		env2 := p.awaitEnvironment(testFileDataEnv2.Params.EnvID)
 		p.assertEnvLookup(env2, testFileDataEnv2.Params)
 		assertEnvProps(t, testFileDataEnv2.Params, env2)
 
-		flags2, _ := env2.GetStore().GetAll(ldstoreimpl.Features())
-		assert.Equal(t, testFileDataEnv2.SDKData[0].Items, flags2)
+		assert.Equal(t, flagsInDescriptors(testFileDataEnv2.SDKData[0].Items), flagsInView(t, env2))
 	})
 }
 
@@ -142,8 +143,7 @@ func TestOfflineModeUpdateEnvironment(t *testing.T) {
 		assert.Equal(t, testFileDataEnv1.Params.SDKKey, client.Key)
 
 		env := p.awaitEnvironment(testFileDataEnv1.Params.EnvID)
-		flags1, _ := env.GetStore().GetAll(ldstoreimpl.Features())
-		assert.Equal(t, testFileDataEnv1.SDKData[0].Items, flags1)
+		assert.Equal(t, flagsInDescriptors(testFileDataEnv1.SDKData[0].Items), flagsInView(t, env))
 
 		testFileDataEnv1a := testFileDataEnv1
 		testFileDataEnv1a.Params.Identifiers.EnvName += "-modified"
@@ -165,13 +165,11 @@ func TestOfflineModeUpdateEnvironment(t *testing.T) {
 		assert.Equal(t, testFileDataEnv1a.Params.Identifiers, env.GetIdentifiers())
 
 		require.Eventually(t, func() bool {
-			flags2, _ := env.GetStore().GetAll(ldstoreimpl.Features())
+			flags2, _ := env.GetView().All(dataview.KindFlag)
 			return len(flags2) == len(newFlags)
 		}, 2*time.Second, 10*time.Millisecond, "store never received the updated flag data")
 
-		flags2, _ := env.GetStore().GetAll(ldstoreimpl.Features())
-		sort.Slice(flags2, func(i, j int) bool { return flags2[i].Key < flags2[j].Key })
-		assert.Equal(t, newFlags, flags2)
+		assert.Equal(t, flagsInDescriptors(newFlags), flagsInView(t, env))
 	})
 }
 
@@ -369,4 +367,29 @@ func TestOfflineModeMalformedUpdateLeavesTheEnvironmentUntouched(t *testing.T) {
 		_, lookupErr := p.relay.getEnvironment(testFileDataEnv1.Params.SDKKey)
 		assert.NoError(t, lookupErr, "the environment keeps the credentials it already had")
 	})
+}
+
+// flagsInView returns the parsed flags in the environment's view, by key.
+func flagsInView(t *testing.T, env relayenv.EnvContext) map[string]*ldmodel.FeatureFlag {
+	t.Helper()
+	items, err := env.GetView().All(dataview.KindFlag)
+	require.NoError(t, err)
+	ret := make(map[string]*ldmodel.FeatureFlag, len(items))
+	for _, item := range items {
+		flag, err := item.Flag()
+		require.NoError(t, err)
+		ret[item.Key] = flag
+	}
+	return ret
+}
+
+// flagsInDescriptors returns the flags that exist in SDK store descriptors, by key.
+func flagsInDescriptors(descriptors []ldstoretypes.KeyedItemDescriptor) map[string]*ldmodel.FeatureFlag {
+	ret := make(map[string]*ldmodel.FeatureFlag, len(descriptors))
+	for _, descriptor := range descriptors {
+		if flag, ok := descriptor.Item.Item.(*ldmodel.FeatureFlag); ok {
+			ret[descriptor.Key] = flag
+		}
+	}
+	return ret
 }

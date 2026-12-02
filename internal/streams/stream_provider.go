@@ -12,9 +12,9 @@ import (
 	"github.com/launchdarkly/ld-relay/v9/internal/basictypes"
 	"github.com/launchdarkly/ld-relay/v9/internal/concurrency"
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 
 	"github.com/launchdarkly/eventsource"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 )
 
 // StreamProvider is an abstraction of a specific kind of SSE event stream, such as the server-side SDK
@@ -42,14 +42,14 @@ type StreamProvider interface {
 	// return nil if it does not support this type of credential.
 	//
 	// This method is used for the old FDv1 protocol.
-	RegisterV1(credential credential.SDKCredential, store EnvStoreQueries, logger *slog.Logger) EnvStreamProvider
+	RegisterV1(credential credential.SDKCredential, view dataview.View, logger *slog.Logger) EnvStreamProvider
 
 	// RegisterV2 tells the StreamProvider about an environment that it should support, and returns an
 	// implementation of EnvStreamProvider for pushing updates related to that environment. It can
 	// return nil if it does not support this type of credential.
 	//
 	// This method is used for the FDv2 protocol, the data-system protocol v9 adds.
-	RegisterV2(credential credential.SDKCredential, store EnvStoreQueries, logger *slog.Logger) EnvStreamProvider
+	RegisterV2(credential credential.SDKCredential, view dataview.View, logger *slog.Logger) EnvStreamProvider
 
 	// Close tells the StreamProvider to release all of its resources and close all connections.
 	Close()
@@ -215,24 +215,4 @@ func newSSEServerWithJitter(maxConnTime time.Duration, jitter time.Duration) *ev
 	s.ReplayAll = true
 	s.MaxConnTime = maxConnTime
 	return s
-}
-
-func removeDeleted(items []ldstoretypes.KeyedItemDescriptor) []ldstoretypes.KeyedItemDescriptor {
-	var ret []ldstoretypes.KeyedItemDescriptor
-	for i, keyedItem := range items {
-		if keyedItem.Item.Item == nil {
-			if ret == nil {
-				ret = make([]ldstoretypes.KeyedItemDescriptor, i)
-				copy(ret, items[0:i])
-			}
-		} else {
-			if ret != nil {
-				ret = append(ret, keyedItem)
-			}
-		}
-	}
-	if ret == nil {
-		return items
-	}
-	return ret
 }
