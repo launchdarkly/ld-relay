@@ -187,9 +187,9 @@ func TestFDv1PollEtagTracksTheData(t *testing.T) {
 	})
 }
 
-// TestFDv1PollOmitsItemsThatCannotBeEncoded checks that the FDv1 poll payload leaves out an item that cannot be
-// encoded, and still serves the other items with a 200.
-func TestFDv1PollOmitsItemsThatCannotBeEncoded(t *testing.T) {
+// TestFDv1PollLeavesOutStoreItemsOfTheWrongType checks that the FDv1 poll payload leaves out a store
+// item that is not a flag or a segment, and still serves the other items with a 200.
+func TestFDv1PollLeavesOutStoreItemsOfTheWrongType(t *testing.T) {
 	for _, params := range []struct {
 		name string
 		kind ldstoretypes.DataKind

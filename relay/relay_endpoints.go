@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
@@ -314,12 +315,7 @@ func buildServerSidePollPayload(
 		})
 		for _, items := range [][]dataview.Item{snapshot.Flags, snapshot.Segments} {
 			for _, item := range items {
-				raw, err := item.Object.Bytes()
-				if err != nil {
-					env.GetView().Omit(item, dataview.FailureEncode, err)
-					continue
-				}
-				payloadWriter.beginPutObject(item.Version, subsystems.ObjectKind(item.Kind), item.Key).Raw(raw)
+				payloadWriter.beginPutObject(item.Version, subsystems.ObjectKind(item.Kind), item.Key).Raw(item.Object.Bytes())
 				payloadWriter.endPutObject()
 			}
 		}
@@ -425,7 +421,7 @@ func pollEvalHandlerV2Shared(w http.ResponseWriter, req *http.Request, maxBodySi
 		evaluator := clientCtx.Env.GetEvaluator()
 
 		_, evalSpan := tr.Start(req.Context(), tracing.SpanEvaluateFlags)
-		evalResults = evaluateFlags(evaluator, snapshot.Flags, sdkKind, ldContext, view.Omit)
+		evalResults = evaluateFlags(evaluator, snapshot.Flags, sdkKind, ldContext, logger)
 		evalSpan.SetAttributes(tracing.FlagCountKey.Int(len(evalResults)))
 		evalSpan.End()
 	}
@@ -542,7 +538,7 @@ func buildAllFlagsPayload(ctx context.Context, tr trace.Tracer, env relayenv.Env
 	defer span.End()
 
 	w := jwriter.NewWriter()
-	writeItemsAsMap(&w, flags, env.GetView().Omit)
+	writeItemsAsMap(&w, flags)
 	respData := w.Bytes()
 	// Compute an overall Etag for the data set by hashing flag keys and versions
 	hash := sha1.New()                                                            //nolint:gosec // just used for insecure hashing
@@ -633,19 +629,19 @@ type flagEvalResult struct {
 
 // evaluateFlags evaluates all flags visible to the given SDK kind against the context.
 // It filters flags by ClientSideAvailability and collects prerequisites. A flag that does not
-// parse goes to omit, and the results leave it out.
+// parse is logged and left out, and the other flags are still evaluated.
 func evaluateFlags(
 	evaluator ldeval.Evaluator,
 	items []dataview.Item,
 	sdkKind basictypes.SDKKind,
 	ldContext ldcontext.Context,
-	omit dataview.OmitFunc,
+	logger *slog.Logger,
 ) []flagEvalResult {
 	var results []flagEvalResult
 	for _, item := range items {
 		flag, err := item.Flag()
 		if err != nil {
-			omit(item, dataview.FailureParse, err)
+			logger.Error("cannot parse flag for evaluation; leaving it out", "key", item.Key, "error", err)
 			continue
 		}
 		if flag == nil {
@@ -744,7 +740,7 @@ func evaluateAllShared(w http.ResponseWriter, req *http.Request, sdkKind basicty
 	evaluator := clientCtx.Env.GetEvaluator()
 
 	_, evalSpan := tr.Start(req.Context(), tracing.SpanEvaluateFlags)
-	evalResults := evaluateFlags(evaluator, items, sdkKind, ldContext, view.Omit)
+	evalResults := evaluateFlags(evaluator, items, sdkKind, ldContext, logger)
 	evalSpan.SetAttributes(tracing.FlagCountKey.Int(len(evalResults)))
 	evalSpan.End()
 
@@ -809,24 +805,10 @@ func pollFlagOrSegment(clientContext relayenv.EnvContext, kind dataview.Kind) fu
 			return
 		}
 
-		bytes, ok := func() ([]byte, bool) {
-			_, span := tr.Start(req.Context(), tracing.SpanSerializePayload)
-			defer span.End()
-			data, err := item.Object.Bytes()
-			if err != nil {
-				// The response holds only this item, so there is nothing else to serve.
-				span.RecordError(err)
-				span.SetStatus(codes.Error, err.Error())
-				clientContext.GetView().Omit(item, dataview.FailureEncode, err)
-				w.WriteHeader(http.StatusInternalServerError)
-				return nil, false
-			}
-			span.SetAttributes(tracing.PayloadSizeKey.Int(len(data)))
-			return data, true
-		}()
-		if !ok {
-			return
-		}
+		_, span := tr.Start(req.Context(), tracing.SpanSerializePayload)
+		bytes := item.Object.Bytes()
+		span.SetAttributes(tracing.PayloadSizeKey.Int(len(bytes)))
+		span.End()
 
 		traceWriteResponse(tr, req, func() (int, error) {
 			return writeCacheableJSONResponse(w, req, clientContext.GetTTL(), bytes, strconv.Itoa(item.Version))
@@ -902,17 +884,11 @@ func formatEtag(etagValue string) string {
 }
 
 // writeItemsAsMap writes the items as a JSON object keyed by item key. Each value is the item's
-// JSON as the view holds it, so nothing is parsed or encoded again. An item that has no usable
-// JSON goes to omit, and the object leaves it out.
-func writeItemsAsMap(w *jwriter.Writer, items []dataview.Item, omit dataview.OmitFunc) {
+// JSON as the view holds it, so nothing is parsed or encoded again.
+func writeItemsAsMap(w *jwriter.Writer, items []dataview.Item) {
 	obj := w.Object()
 	for _, item := range items {
-		raw, err := item.Object.Bytes()
-		if err != nil {
-			omit(item, dataview.FailureEncode, err)
-			continue
-		}
-		obj.Name(item.Key).Raw(raw)
+		obj.Name(item.Key).Raw(item.Object.Bytes())
 	}
 	obj.End()
 }

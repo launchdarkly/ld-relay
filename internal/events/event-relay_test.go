@@ -410,6 +410,5 @@ func makeTestView(t *testing.T) (dataview.View, chan subsystems.ChangeSet) {
 		close(c)
 		<-done
 	})
-	return dataview.FromSDKStore(func() subsystems.ReadOnlyDataStore { return fakeStore },
-		func(dataview.Item, dataview.Failure, error) {}), c
+	return dataview.FromSDKStore(func() subsystems.ReadOnlyDataStore { return fakeStore }, slog.Default()), c
 }

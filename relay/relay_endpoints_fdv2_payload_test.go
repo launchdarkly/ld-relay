@@ -145,7 +145,7 @@ func TestFDv2PayloadWriterFullTransferMatchesStreamingEncoders(t *testing.T) {
 			Version: segment.Version,
 			Object:  dataview.NewJSONObject(dataview.KindSegment, segmentJSONWriter.Bytes()),
 		},
-	}, selector, noOmit)
+	}, selector)
 
 	assertPayloadMatchesStreamEvents(t, doc, streamEvents)
 }

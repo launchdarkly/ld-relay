@@ -49,7 +49,6 @@ type serverSideStreamProvider struct {
 type serverSideEnvStreamProvider struct {
 	server   *eventsource.Server
 	channels []string
-	view     dataview.View
 	isV2     bool
 	logger   *slog.Logger
 }
@@ -198,7 +197,7 @@ func (s *serverSideStreamProvider) RegisterV1(
 		initObserver: s.initObserver,
 	}
 	s.fdv1Server.Register(credential.String(), repo)
-	envStream := &serverSideEnvStreamProvider{server: s.fdv1Server, channels: []string{credential.String()}, view: view, isV2: false, logger: logger}
+	envStream := &serverSideEnvStreamProvider{server: s.fdv1Server, channels: []string{credential.String()}, isV2: false, logger: logger}
 	return envStream
 }
 
@@ -216,7 +215,7 @@ func (s *serverSideStreamProvider) RegisterV2(
 		initObserver: s.initObserver,
 	}
 	s.fdv2Server.Register(credential.String(), repo)
-	envStream := &serverSideEnvStreamProvider{server: s.fdv2Server, channels: []string{credential.String()}, view: view, isV2: true, logger: logger}
+	envStream := &serverSideEnvStreamProvider{server: s.fdv2Server, channels: []string{credential.String()}, isV2: true, logger: logger}
 	return envStream
 }
 
@@ -236,12 +235,12 @@ func (e *serverSideEnvStreamProvider) Apply(update dataview.Update) {
 func (e *serverSideEnvStreamProvider) makeEvents(update dataview.Update) []eventsource.Event {
 	if e.isV2 {
 		if update.Intent == dataview.IntentFull {
-			return MakeEventsForSetBasis(update.Changes, update.Selector, e.view.Omit)
+			return MakeEventsForSetBasis(update.Changes, update.Selector)
 		}
-		return MakeEventsForApplyDelta(update.Changes, update.Selector, e.view.Omit)
+		return MakeEventsForApplyDelta(update.Changes, update.Selector)
 	}
 	if update.Intent == dataview.IntentFull {
-		return []eventsource.Event{MakeServerSidePutEvent(update.Changes, e.view.Omit)}
+		return []eventsource.Event{MakeServerSidePutEvent(update.Changes)}
 	}
 	events := make([]eventsource.Event, 0, len(update.Changes))
 	for _, change := range update.Changes {
@@ -252,9 +251,7 @@ func (e *serverSideEnvStreamProvider) makeEvents(update dataview.Update) []event
 			events = append(events, MakeServerSideDeleteEvent(change.Kind, change.Key, change.Version))
 			continue
 		}
-		if event, ok := MakeServerSidePatchEvent(change, e.view.Omit); ok {
-			events = append(events, event)
-		}
+		events = append(events, MakeServerSidePatchEvent(change))
 	}
 	return events
 }
@@ -546,7 +543,7 @@ func (r *serverSideEnvStreamRepository) serializePutV1(ctx context.Context, snap
 		items := make([]dataview.Item, 0, len(snapshot.Flags)+len(snapshot.Segments))
 		items = append(items, snapshot.Flags...)
 		items = append(items, snapshot.Segments...)
-		event := MakeServerSidePutEvent(items, r.view.Omit)
+		event := MakeServerSidePutEvent(items)
 		// The put event serializes its payload only when something reads it. Cause that
 		// serialization here, inside the single flight and while the budget slot is held.
 		// Then the slot accounts for the memory of the payload, and everyone in this flight
@@ -570,7 +567,7 @@ func (r *serverSideEnvStreamRepository) serializeBasisV2(
 		items := make([]dataview.Item, 0, len(snapshot.Flags)+len(snapshot.Segments))
 		items = append(items, snapshot.Flags...)
 		items = append(items, snapshot.Segments...)
-		return MakeEventsForSetBasis(items, snapshot.Selector, r.view.Omit), nil
+		return MakeEventsForSetBasis(items, snapshot.Selector), nil
 	})
 	// The value is always a slice of events.
 	return data.([]eventsource.Event)

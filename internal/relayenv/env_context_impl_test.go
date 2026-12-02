@@ -890,17 +890,3 @@ func TestEnvironmentLogLevel(t *testing.T) {
 		assert.Equal(t, []string{"debug message"}, mock.AllMessages())
 	})
 }
-
-func TestOmitObjectLogsTheObjectAndFailure(t *testing.T) {
-	logger, logs := logtest.NewMockLogger()
-	env := &envContextImpl{logger: logger}
-
-	item := dataview.Item{Kind: dataview.KindFlag, Key: "bad-flag", Version: 2}
-	env.omitObject(item, dataview.FailureParse, errors.New("bad JSON"))
-
-	entries := logs.EntriesForLevel(slog.LevelError)
-	require.Len(t, entries, 1)
-	assert.Contains(t, entries[0].Message, "leaving it out of the response")
-	assert.Equal(t, "bad-flag", entries[0].Attrs["key"])
-	assert.Equal(t, dataview.FailureParse, entries[0].Attrs["failure"])
-}

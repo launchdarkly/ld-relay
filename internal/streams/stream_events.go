@@ -63,24 +63,13 @@ func makeServerIntentEvent(payload subsystems.Payload) eventsource.Event {
 	return fdv2Event{name: subsystems.EventServerIntent, data: string(w.Bytes())}
 }
 
-// usableBytes returns the JSON of the item. If the item has no usable JSON, usableBytes gives the
-// item to omit and returns false. The caller then leaves the item out and sends the other items.
-func usableBytes(item dataview.Item, omit dataview.OmitFunc) ([]byte, bool) {
-	raw, err := item.Object.Bytes()
-	if err != nil {
-		omit(item, dataview.FailureEncode, err)
-		return nil, false
-	}
-	return raw, true
-}
-
-func makePutObjectEvent(item dataview.Item, raw []byte) eventsource.Event {
+func makePutObjectEvent(item dataview.Item) eventsource.Event {
 	w := jwriter.NewWriter()
 	obj := w.Object()
 	obj.Name("version").Int(item.Version)
 	obj.Name("kind").String(string(item.Kind))
 	obj.Name("key").String(item.Key)
-	obj.Name("object").Raw(raw)
+	obj.Name("object").Raw(item.Object.Bytes())
 	obj.End()
 	return fdv2Event{name: subsystems.EventPutObject, data: string(w.Bytes())}
 }
@@ -115,8 +104,8 @@ func MakeEventsForUpToDate(selector dataview.Selector) []eventsource.Event {
 }
 
 // MakeEventsForSetBasis creates the FDv2 events that replace all of a client's data with the
-// items. An item that has no usable JSON goes to omit, and the events leave it out.
-func MakeEventsForSetBasis(items []dataview.Item, selector dataview.Selector, omit dataview.OmitFunc) []eventsource.Event {
+// items.
+func MakeEventsForSetBasis(items []dataview.Item, selector dataview.Selector) []eventsource.Event {
 	events := make([]eventsource.Event, 0, len(items)+2)
 	events = append(events, makeServerIntentEvent(subsystems.Payload{
 		ID:     selector.State,
@@ -125,35 +114,27 @@ func MakeEventsForSetBasis(items []dataview.Item, selector dataview.Selector, om
 		Reason: "cant-catchup",
 	}))
 	for _, item := range items {
-		if raw, ok := usableBytes(item, omit); ok {
-			events = append(events, makePutObjectEvent(item, raw))
-		}
+		events = append(events, makePutObjectEvent(item))
 	}
 	return append(events, makePayloadTransferredEvent(selector))
 }
 
-// MakeEventsForApplyDelta creates the FDv2 events that apply the changes to a client's data. A
-// change that has no usable JSON goes to omit, and the events leave it out.
-func MakeEventsForApplyDelta(changes []dataview.Item, selector dataview.Selector, omit dataview.OmitFunc) []eventsource.Event {
+// MakeEventsForApplyDelta creates the FDv2 events that apply the changes to a client's data.
+func MakeEventsForApplyDelta(changes []dataview.Item, selector dataview.Selector) []eventsource.Event {
 	events := make([]eventsource.Event, 0, len(changes)+1)
 	for _, change := range changes {
 		if change.Deleted {
 			events = append(events, makeDeleteObjectEvent(change))
-			continue
-		}
-		if raw, ok := usableBytes(change, omit); ok {
-			events = append(events, makePutObjectEvent(change, raw))
+		} else {
+			events = append(events, makePutObjectEvent(change))
 		}
 	}
 	return append(events, makePayloadTransferredEvent(selector))
 }
 
 // MakeServerSidePutEvent creates a "put" event for server-side SDKs. The event contains the flags
-// and the segments in items. FDv1 has no other kinds, so the event omits them. An item that has
-// no usable JSON goes to omit, and the event leaves it out.
-func MakeServerSidePutEvent(items []dataview.Item, omit dataview.OmitFunc) eventsource.Event {
-	flags := encodeItems(items, dataview.KindFlag, omit)
-	segments := encodeItems(items, dataview.KindSegment, omit)
+// and the segments in items. FDv1 has no other kinds, so the event omits them.
+func MakeServerSidePutEvent(items []dataview.Item) eventsource.Event {
 	return deferredEvent{
 		name: "put",
 		result: util.NewStringMemoizer(func() string {
@@ -161,8 +142,8 @@ func MakeServerSidePutEvent(items []dataview.Item, omit dataview.OmitFunc) event
 			obj := w.Object()
 			obj.Name("path").String("/")
 			dataObj := obj.Name("data").Object()
-			writeEncodedItems(dataObj.Name("flags"), flags)
-			writeEncodedItems(dataObj.Name("segments"), segments)
+			writeItems(dataObj.Name("flags"), items, dataview.KindFlag)
+			writeItems(dataObj.Name("segments"), items, dataview.KindSegment)
 			dataObj.End()
 			obj.End()
 			return string(w.Bytes())
@@ -171,31 +152,27 @@ func MakeServerSidePutEvent(items []dataview.Item, omit dataview.OmitFunc) event
 }
 
 // MakeServerSideFlagsOnlyPutEvent creates a "put" event for old server-side SDKs that use the
-// flags-only stream. The event contains only the flags in items. A flag that has no usable JSON
-// goes to omit, and the event leaves it out.
-func MakeServerSideFlagsOnlyPutEvent(items []dataview.Item, omit dataview.OmitFunc) eventsource.Event {
-	flags := encodeItems(items, dataview.KindFlag, omit)
+// flags-only stream. The event contains only the flags in items.
+func MakeServerSideFlagsOnlyPutEvent(items []dataview.Item) eventsource.Event {
 	return deferredEvent{
 		name: "put",
 		result: util.NewStringMemoizer(func() string {
 			w := jwriter.NewWriter()
-			writeEncodedItems(&w, flags)
+			writeItems(&w, items, dataview.KindFlag)
 			return string(w.Bytes())
 		}),
 	}
 }
 
-// MakeServerSidePatchEvent creates a "patch" event for server-side SDKs. If the item has no
-// usable JSON, the item goes to omit, and the boolean is false.
-func MakeServerSidePatchEvent(item dataview.Item, omit dataview.OmitFunc) (eventsource.Event, bool) {
-	return makePatchEvent(item, false, omit)
+// MakeServerSidePatchEvent creates a "patch" event for server-side SDKs.
+func MakeServerSidePatchEvent(item dataview.Item) eventsource.Event {
+	return makePatchEvent(item, false)
 }
 
 // MakeServerSideFlagsOnlyPatchEvent creates a "patch" event for old server-side SDKs that use
-// the flags-only stream. If the item has no usable JSON, the item goes to omit, and the boolean
-// is false.
-func MakeServerSideFlagsOnlyPatchEvent(item dataview.Item, omit dataview.OmitFunc) (eventsource.Event, bool) {
-	return makePatchEvent(item, true, omit)
+// the flags-only stream.
+func MakeServerSideFlagsOnlyPatchEvent(item dataview.Item) eventsource.Event {
+	return makePatchEvent(item, true)
 }
 
 // MakeServerSideDeleteEvent creates a "delete" event for server-side SDKs.
@@ -219,40 +196,18 @@ func MakePingEvent() eventsource.Event {
 	// is not published by eventsource, causing the event to be ignored.
 }
 
-// encodedItem is an FDv1 item with its JSON.
-type encodedItem struct {
-	key string
-	raw []byte
-}
-
-// encodeItems gets the JSON of each item of one kind. It gets the JSON before the event exists,
-// so that each omitted item is reported one time, when the event is made.
-func encodeItems(items []dataview.Item, kind dataview.Kind, omit dataview.OmitFunc) []encodedItem {
-	var ret []encodedItem
-	for _, item := range items {
-		if item.Kind != kind {
-			continue
-		}
-		if raw, ok := usableBytes(item, omit); ok {
-			ret = append(ret, encodedItem{key: item.Key, raw: raw})
-		}
-	}
-	return ret
-}
-
-func writeEncodedItems(w *jwriter.Writer, items []encodedItem) {
+// writeItems writes the items of one kind as a JSON object keyed by item key.
+func writeItems(w *jwriter.Writer, items []dataview.Item, kind dataview.Kind) {
 	obj := w.Object()
 	for _, item := range items {
-		obj.Name(item.key).Raw(item.raw)
+		if item.Kind == kind {
+			obj.Name(item.Key).Raw(item.Object.Bytes())
+		}
 	}
 	obj.End()
 }
 
-func makePatchEvent(item dataview.Item, oldStylePath bool, omit dataview.OmitFunc) (eventsource.Event, bool) {
-	raw, ok := usableBytes(item, omit)
-	if !ok {
-		return nil, false
-	}
+func makePatchEvent(item dataview.Item, oldStylePath bool) eventsource.Event {
 	path := makePath(item.Kind, item.Key, oldStylePath)
 	return deferredEvent{
 		name: "patch",
@@ -260,11 +215,11 @@ func makePatchEvent(item dataview.Item, oldStylePath bool, omit dataview.OmitFun
 			w := jwriter.NewWriter()
 			obj := w.Object()
 			obj.Name("path").String(path)
-			obj.Name("data").Raw(raw)
+			obj.Name("data").Raw(item.Object.Bytes())
 			obj.End()
 			return string(w.Bytes())
 		}),
-	}, true
+	}
 }
 
 func makeDeleteEvent(kind dataview.Kind, key string, version int, oldStylePath bool) eventsource.Event {

@@ -16,7 +16,7 @@ func BenchmarkSerializePutEventWithManyFlags(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		event := MakeServerSidePutEvent(allData, noOmit)
+		event := MakeServerSidePutEvent(allData)
 		benchmarkStringResult = event.Data()
 	}
 }
@@ -29,7 +29,7 @@ func BenchmarkMakeEventsForSetBasisWithManyFlags(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		events := MakeEventsForSetBasis(allData, selector, noOmit)
+		events := MakeEventsForSetBasis(allData, selector)
 		for _, event := range events {
 			benchmarkStringResult = event.Data()
 		}

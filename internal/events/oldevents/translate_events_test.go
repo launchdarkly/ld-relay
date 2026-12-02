@@ -281,18 +281,15 @@ func TestTranslateFeatureEventFailsFromDataStoreProblems(t *testing.T) {
 		}
 	})
 
-	t.Run("we need flag data but the flag does not parse, so the event is kept", func(t *testing.T) {
+	t.Run("we need flag data but the flag does not parse", func(t *testing.T) {
 		for _, p := range allParams {
 			t.Run(p.input, func(t *testing.T) {
 				fe := requireParsedEvent(t, p.input, FeatureEvent{}).(FeatureEvent)
 
-				var omitted []string
-				view := fakeView{initialized: true, raw: []byte(`{"key": 3}`), omitted: &omitted}
+				view := fakeView{initialized: true, raw: []byte(`{"key": 3}`)}
 
-				evalData, err := TranslateFeatureEvent(fe, p.schemaVersion, view)
-				require.NoError(t, err, "the event is kept")
-				assert.False(t, evalData.RequireFullEvent, "no flag properties are filled in")
-				assert.Equal(t, []string{"flagkey:parse"}, omitted)
+				_, err := TranslateFeatureEvent(fe, p.schemaVersion, view)
+				assert.Error(t, err)
 			})
 		}
 	})
@@ -369,14 +366,6 @@ type fakeView struct {
 	flag        *ldmodel.FeatureFlag
 	raw         []byte
 	err         error
-	omitted     *[]string
-}
-
-// Omit records the key and the failure of the item, if the test asks for that.
-func (v fakeView) Omit(item dataview.Item, failure dataview.Failure, _ error) {
-	if v.omitted != nil {
-		*v.omitted = append(*v.omitted, item.Key+":"+string(failure))
-	}
 }
 
 func (v fakeView) Initialized() bool { return v.initialized }

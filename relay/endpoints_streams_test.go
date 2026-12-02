@@ -3,6 +3,7 @@ package relay
 import (
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"testing"
 	"time"
@@ -151,8 +152,8 @@ func TestEndpointsStreamingServerSide(t *testing.T) {
 	env := st.EnvMain
 	sdkKey := env.Config.SDKKey
 	allData := allDataItems(t)
-	allPut := streams.MakeServerSidePutEvent(allData, noOmit)
-	flagsPut := streams.MakeServerSideFlagsOnlyPutEvent(allData, noOmit)
+	allPut := streams.MakeServerSidePutEvent(allData)
+	flagsPut := streams.MakeServerSideFlagsOnlyPutEvent(allData)
 	expectedAllData := []byte(allPut.Data())
 	expectedFlagsData := []byte(flagsPut.Data())
 
@@ -271,7 +272,7 @@ func TestEndpointsStreamingJSClient(t *testing.T) {
 func allDataItems(t *testing.T) []dataview.Item {
 	t.Helper()
 	store := testclient.NewFakeStore(st.AllData)
-	snapshot, err := dataview.FromSDKStore(func() subsystems.ReadOnlyDataStore { return store }, noOmit).Snapshot()
+	snapshot, err := dataview.FromSDKStore(func() subsystems.ReadOnlyDataStore { return store }, slog.Default()).Snapshot()
 	require.NoError(t, err)
 	return append(snapshot.Flags, snapshot.Segments...)
 }

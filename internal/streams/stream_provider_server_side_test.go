@@ -80,7 +80,7 @@ func TestStreamProviderServerSide(t *testing.T) {
 			require.NotNil(t, esp)
 			defer esp.Close()
 
-			verifyHandlerInitialEvent(t, sp, validCredential, MakeServerSidePutEvent(allData, noOmit))
+			verifyHandlerInitialEvent(t, sp, validCredential, MakeServerSidePutEvent(allData))
 		})
 	})
 
@@ -100,7 +100,7 @@ func TestStreamProviderServerSide(t *testing.T) {
 			require.NotNil(t, esp)
 			defer esp.Close()
 
-			verifyHandlerInitialEvent(t, sp, validCredential, MakeServerSidePutEvent(allDataWithoutDeleted, noOmit))
+			verifyHandlerInitialEvent(t, sp, validCredential, MakeServerSidePutEvent(allDataWithoutDeleted))
 		})
 	})
 
@@ -148,50 +148,7 @@ func TestStreamProviderServerSide(t *testing.T) {
 			store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 				return dataview.Snapshot{}, nil
 			})
-			verifyHandlerInitialEvent(t, sp, validCredential, MakeServerSidePutEvent(nil, noOmit))
-		})
-	})
-
-	t.Run("initial event - item cannot be encoded is omitted", func(t *testing.T) {
-		store := newMockView()
-		store.setupSnapshotFn(func() (dataview.Snapshot, error) {
-			bad := dataview.Item{Kind: dataview.KindFlag, Key: "bad", Version: 1, Object: badObject{}}
-			return dataview.Snapshot{Flags: []dataview.Item{flagItem(testFlag1), bad}}, nil
-		})
-
-		withStreamProvider(t, 0, func(sp StreamProvider) {
-			esp := sp.RegisterV1(validCredential, store, slog.Default())
-			require.NotNil(t, esp)
-			defer esp.Close()
-
-			// The put leaves out the bad item and keeps the others.
-			verifyHandlerInitialEvent(t, sp, validCredential,
-				MakeServerSidePutEvent([]dataview.Item{flagItem(testFlag1)}, noOmit))
-			assert.Equal(t, []string{"bad:encode"}, store.Omitted())
-		})
-	})
-
-	t.Run("update with an item that cannot be encoded omits the item", func(t *testing.T) {
-		store := newMockView()
-
-		withStreamProvider(t, 0, func(sp StreamProvider) {
-			esp := sp.RegisterV1(validCredential, store, slog.Default())
-			require.NotNil(t, esp)
-			defer esp.Close()
-
-			update := dataview.Update{
-				Intent:   dataview.IntentChanges,
-				Selector: dataview.Selector{State: "state", Version: 2},
-				Changes: []dataview.Item{
-					flagItem(testFlag1),
-					{Kind: dataview.KindFlag, Key: "bad", Version: 1, Object: badObject{}},
-				},
-			}
-			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil, noOmit),
-				func() { esp.Apply(update) },
-				mustPatch(MakeServerSidePatchEvent(flagItem(testFlag1), noOmit)),
-			)
-			assert.Equal(t, []string{"bad:encode"}, store.Omitted())
+			verifyHandlerInitialEvent(t, sp, validCredential, MakeServerSidePutEvent(nil))
 		})
 	})
 
@@ -219,9 +176,9 @@ func TestStreamProviderServerSide(t *testing.T) {
 
 			newData := []dataview.Item{flagItem(testFlag1), segmentItem(testSegment1)}
 
-			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil, noOmit),
+			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil),
 				func() { esp.Apply(toUpdate(changeSet)) },
-				MakeServerSidePutEvent(newData, noOmit),
+				MakeServerSidePutEvent(newData),
 			)
 		})
 	})
@@ -248,9 +205,9 @@ func TestStreamProviderServerSide(t *testing.T) {
 				Finish(subsystems.NewSelector("state", 1))
 			require.NoError(t, err)
 
-			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil, noOmit),
+			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil),
 				func() { esp.Apply(toUpdate(flagChangeSet)) },
-				mustPatch(MakeServerSidePatchEvent(flagItem(testFlag1), noOmit)),
+				MakeServerSidePatchEvent(flagItem(testFlag1)),
 			)
 
 			assert.NoError(t, changeSetBuilder.ExpectChanges())
@@ -260,9 +217,9 @@ func TestStreamProviderServerSide(t *testing.T) {
 				Finish(subsystems.NewSelector("state", 2))
 			require.NoError(t, err)
 
-			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil, noOmit),
+			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil),
 				func() { esp.Apply(toUpdate(segmentChangeSet)) },
-				mustPatch(MakeServerSidePatchEvent(segmentItem(testSegment1), noOmit)),
+				MakeServerSidePatchEvent(segmentItem(testSegment1)),
 			)
 
 			assert.NoError(t, changeSetBuilder.ExpectChanges())
@@ -272,7 +229,7 @@ func TestStreamProviderServerSide(t *testing.T) {
 				Finish(subsystems.NewSelector("state", 3))
 			require.NoError(t, err)
 
-			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil, noOmit),
+			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil),
 				func() { esp.Apply(toUpdate(deleteFlagChangeSet)) },
 				MakeServerSideDeleteEvent(dataview.KindFlag, testFlag1.Key, testFlag1.Version),
 			)
@@ -284,7 +241,7 @@ func TestStreamProviderServerSide(t *testing.T) {
 				Finish(subsystems.NewSelector("state", 4))
 			require.NoError(t, err)
 
-			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil, noOmit),
+			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil),
 				func() { esp.Apply(toUpdate(deleteSegmentChangeSet)) },
 				MakeServerSideDeleteEvent(dataview.KindSegment, testSegment1.Key, testSegment1.Version),
 			)

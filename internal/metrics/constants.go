@@ -22,7 +22,6 @@ const (
 	eventsFailedMeasureName    = "launchdarkly.relay.events.failed"
 	eventsDroppedMeasureName   = "launchdarkly.relay.events.dropped"
 	eventsPendingMeasureName   = "launchdarkly.relay.events.pending"
-	objectsOmittedMeasureName  = "launchdarkly.relay.objects.omitted"
 
 	// The initialization-delivery limiter instruments. They are active only when the
 	// [Concurrency] limit is configured.
@@ -130,10 +129,6 @@ var (
 	envNameAttrKey       = attribute.Key("launchdarkly.environment.name")    //nolint:gochecknoglobals
 	applicationIDAttrKey = attribute.Key("launchdarkly.application.id")      //nolint:gochecknoglobals
 	endpointTypeAttrKey  = attribute.Key("launchdarkly.relay.endpoint.type") //nolint:gochecknoglobals
-
-	// Attribute keys for the omitted-objects instrument.
-	objectKindAttrKey    = attribute.Key("launchdarkly.relay.object.kind")    //nolint:gochecknoglobals
-	objectFailureAttrKey = attribute.Key("launchdarkly.relay.object.failure") //nolint:gochecknoglobals
 
 	// Attribute keys for the initialization-delivery limiter instruments.
 	initReasonAttrKey     = attribute.Key("launchdarkly.relay.init.reason")      //nolint:gochecknoglobals

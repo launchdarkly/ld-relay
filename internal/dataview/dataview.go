@@ -39,8 +39,8 @@ func (s Selector) Defined() bool {
 // The serialized form and the parsed form are both shared with every other reader of the same
 // object. Callers must treat both as read-only.
 type Object interface {
-	// Bytes returns the object's JSON. It returns an error if the object cannot be encoded.
-	Bytes() ([]byte, error)
+	// Bytes returns the object's JSON.
+	Bytes() []byte
 
 	// Item returns the object as an *ldmodel.FeatureFlag or an *ldmodel.Segment. It returns nil
 	// with no error for a kind that relay does not parse. It returns an error for JSON that the
@@ -139,22 +139,4 @@ type View interface {
 
 	// All returns every item of one kind.
 	All(kind Kind) ([]Item, error)
-
-	// Omit reports an item that a consumer leaves out because it cannot use the item. The
-	// consumer still serves the other items. Omit logs the failure and counts it in a metric.
-	Omit(item Item, failure Failure, err error)
 }
-
-// Failure tells what a consumer could not do with an object.
-type Failure string
-
-const (
-	// FailureEncode is a failure to get the JSON of an object.
-	FailureEncode Failure = "encode"
-
-	// FailureParse is a failure to parse the JSON of an object into a flag or a segment.
-	FailureParse Failure = "parse"
-)
-
-// OmitFunc receives each item that a consumer of a view leaves out. See View.Omit.
-type OmitFunc func(item Item, failure Failure, err error)

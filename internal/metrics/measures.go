@@ -21,7 +21,6 @@ type Instruments struct {
 	eventsFailedSend    metric.Int64Counter       // cumulative count of events that failed to send
 	eventsBytesSent     metric.Int64Counter       // cumulative bytes of event payloads successfully sent
 	pendingEvents       metric.Int64Gauge         // current number of events pending delivery
-	objectsOmitted      metric.Int64Counter       // cumulative count of objects left out of responses
 }
 
 // Measure identifies what to record in the usage data Relay reports to LaunchDarkly. The platform
@@ -116,14 +115,7 @@ func newInstruments(meter metric.Meter) (*Instruments, error) {
 	if err != nil {
 		return nil, err
 	}
-	objectsOmitted, err := meter.Int64Counter(objectsOmittedMeasureName,
-		metric.WithDescription("Flags and segments left out of a response because Relay could not encode or parse them"),
-		metric.WithUnit("{object}"))
-	if err != nil {
-		return nil, err
-	}
 	return &Instruments{
-		objectsOmitted:      objectsOmitted,
 		connections:         connections,
 		requests:            requests,
 		requestDuration:     requestDuration,
@@ -292,24 +284,4 @@ func (r *EventMetricsRecorder) RecordEventsFailedSend(count int, metadata ldeven
 	}
 	attrs := attribute.NewSet(kvs...)
 	r.instruments.eventsFailedSend.Add(context.Background(), int64(count), metric.WithAttributeSet(attrs))
-}
-
-// ObjectMetricsRecorder records the flags and segments that the serving code leaves out of a
-// response. It uses environment-level attributes only, because one omission can affect many
-// requests and streams.
-type ObjectMetricsRecorder struct {
-	instruments *Instruments
-	envKVs      []attribute.KeyValue // private copy, safe for concurrent read
-}
-
-// RecordOmitted records one object that was left out. The kind is flag or segment, and the
-// failure is encode or parse.
-func (r *ObjectMetricsRecorder) RecordOmitted(kind, failure string) {
-	if r == nil || r.instruments == nil {
-		return
-	}
-	attrs := make([]attribute.KeyValue, 0, len(r.envKVs)+2)
-	attrs = append(attrs, r.envKVs...)
-	attrs = append(attrs, objectKindAttrKey.String(kind), objectFailureAttrKey.String(failure))
-	r.instruments.objectsOmitted.Add(context.Background(), 1, metric.WithAttributes(attrs...))
 }

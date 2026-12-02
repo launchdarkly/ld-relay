@@ -12,8 +12,7 @@ import (
 //
 // The evaluator calls the provider for each flag it evaluates, and for each prerequisite and
 // segment that the flag refers to. A missing item and an item that does not parse both read as
-// absent. The evaluator then uses its normal result for a missing item. The provider gives an
-// item that does not parse to View.Omit.
+// absent. The evaluator then uses its normal result for a missing item.
 func NewEvaluatorDataProvider(view View, logger *slog.Logger) ldeval.DataProvider {
 	return evaluatorDataProvider{view: view, logger: logger}
 }
@@ -30,7 +29,7 @@ func (p evaluatorDataProvider) GetFeatureFlag(key string) *ldmodel.FeatureFlag {
 	}
 	flag, err := item.Flag()
 	if err != nil {
-		p.view.Omit(item, FailureParse, err)
+		p.logger.Error("cannot parse flag for evaluation; treating it as absent", "key", key, "error", err)
 		return nil
 	}
 	return flag
@@ -43,7 +42,7 @@ func (p evaluatorDataProvider) GetSegment(key string) *ldmodel.Segment {
 	}
 	segment, err := item.Segment()
 	if err != nil {
-		p.view.Omit(item, FailureParse, err)
+		p.logger.Error("cannot parse segment for evaluation; treating it as absent", "key", key, "error", err)
 		return nil
 	}
 	return segment

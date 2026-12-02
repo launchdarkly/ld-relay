@@ -165,9 +165,8 @@ func buildLatestAllPayload(ctx context.Context, tr trace.Tracer, env relayenv.En
 
 	w := jwriter.NewWriter()
 	obj := w.Object()
-	omit := env.GetView().Omit
-	writeItemsAsMap(obj.Name("flags"), data.flags, omit)
-	writeItemsAsMap(obj.Name("segments"), data.segments, omit)
+	writeItemsAsMap(obj.Name("flags"), data.flags)
+	writeItemsAsMap(obj.Name("segments"), data.segments)
 	obj.End()
 
 	if err := w.Error(); err != nil {

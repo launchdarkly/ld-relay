@@ -128,7 +128,9 @@ func (er *eventSummarizingRelay) enqueue(metadata EventPayloadMetadata, rawEvent
 			er.logger.Error("error in event processing, event was discarded", "error", err)
 			continue
 		}
-		_ = er.dispatchEvent(queue.eventProcessor, oldEvent, rawEvent, metadata.SchemaVersion)
+		if err := er.dispatchEvent(queue.eventProcessor, oldEvent, rawEvent, metadata.SchemaVersion); err != nil {
+			er.logger.Error("error in event processing, event was discarded", "error", err)
+		}
 	}
 }
 

@@ -69,7 +69,7 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 			require.NotNil(t, esp)
 			defer esp.Close()
 
-			verifyHandlerInitialEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(allData, noOmit))
+			verifyHandlerInitialEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(allData))
 		})
 	})
 
@@ -84,7 +84,7 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 			require.NotNil(t, esp)
 			defer esp.Close()
 
-			verifyHandlerInitialEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(allDataWithoutDeleted, noOmit))
+			verifyHandlerInitialEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(allDataWithoutDeleted))
 		})
 	})
 
@@ -140,34 +140,10 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 
 			newData := []dataview.Item{flagItem(testFlag1), segmentItem(testSegment1)}
 
-			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil, noOmit),
+			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil),
 				func() { esp.Apply(toUpdate(changeSet)) },
-				MakeServerSideFlagsOnlyPutEvent(newData, noOmit),
+				MakeServerSideFlagsOnlyPutEvent(newData),
 			)
-		})
-	})
-
-	t.Run("update with an item that cannot be encoded omits the item", func(t *testing.T) {
-		store := newMockView()
-
-		withStreamProvider(t, 0, func(sp StreamProvider) {
-			esp := sp.RegisterV1(validCredential, store, slog.Default())
-			require.NotNil(t, esp)
-			defer esp.Close()
-
-			update := dataview.Update{
-				Intent:   dataview.IntentChanges,
-				Selector: dataview.Selector{State: "state", Version: 2},
-				Changes: []dataview.Item{
-					{Kind: dataview.KindFlag, Key: "bad", Version: 1, Object: badObject{}},
-					flagItem(testFlag1),
-				},
-			}
-			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil, noOmit),
-				func() { esp.Apply(update) },
-				mustPatch(MakeServerSideFlagsOnlyPatchEvent(flagItem(testFlag1), noOmit)),
-			)
-			assert.Equal(t, []string{"bad:encode"}, store.Omitted())
 		})
 	})
 
@@ -193,9 +169,9 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 				Finish(subsystems.NewSelector("state", 1))
 			require.NoError(t, err)
 
-			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil, noOmit),
+			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil),
 				func() { esp.Apply(toUpdate(flagChangeSet)) },
-				mustPatch(MakeServerSideFlagsOnlyPatchEvent(flagItem(testFlag1), noOmit)),
+				MakeServerSideFlagsOnlyPatchEvent(flagItem(testFlag1)),
 			)
 
 			assert.NoError(t, changeSetBuilder.ExpectChanges())
@@ -205,7 +181,7 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 				Finish(subsystems.NewSelector("state", 2))
 			require.NoError(t, err)
 
-			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil, noOmit),
+			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil),
 				func() { esp.Apply(toUpdate(segmentChangeSet)) },
 				nil,
 			)
@@ -216,7 +192,7 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 				AddDelete(subsystems.FlagKind, testFlag1.Key, 2).
 				Finish(subsystems.NewSelector("state", 3))
 			require.NoError(t, err)
-			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil, noOmit),
+			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil),
 				func() { esp.Apply(toUpdate(deleteFlagChangeSet)) },
 				MakeServerSideFlagsOnlyDeleteEvent(testFlag1.Key, 2),
 			)
@@ -228,7 +204,7 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 				Finish(subsystems.NewSelector("state", 4))
 			require.NoError(t, err)
 
-			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil, noOmit),
+			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil),
 				func() { esp.Apply(toUpdate(deleteSegmentChangeSet)) },
 				nil,
 			)

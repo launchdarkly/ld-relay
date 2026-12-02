@@ -1,6 +1,9 @@
 package dataview
 
 import (
+	"fmt"
+	"log/slog"
+
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
@@ -10,19 +13,16 @@ import (
 // relay's data, and goes away with the client.
 //
 // The function supplies the store on each read, because the store does not exist until the
-// client starts. Until then the view is not initialized. The view gives each omitted item to
-// omit.
-func FromSDKStore(store func() subsystems.ReadOnlyDataStore, omit OmitFunc) View {
-	return sdkView{store: store, omit: omit}
+// client starts. Until then the view is not initialized. The logger receives the store items
+// that are not a flag or a segment. The SDK does not make such items, so a log entry shows a
+// relay or SDK bug.
+func FromSDKStore(store func() subsystems.ReadOnlyDataStore, logger *slog.Logger) View {
+	return sdkView{store: store, logger: logger}
 }
 
 type sdkView struct {
-	store func() subsystems.ReadOnlyDataStore
-	omit  OmitFunc
-}
-
-func (v sdkView) Omit(item Item, failure Failure, err error) {
-	v.omit(item, failure, err)
+	store  func() subsystems.ReadOnlyDataStore
+	logger *slog.Logger
 }
 
 func (v sdkView) Initialized() bool {
@@ -41,8 +41,8 @@ func (v sdkView) Snapshot() (Snapshot, error) {
 	}
 	return Snapshot{
 		Selector: selectorFromSDK(selector),
-		Flags:    itemsFromSDK(KindFlag, data[ldstoreimpl.Features()]),
-		Segments: itemsFromSDK(KindSegment, data[ldstoreimpl.Segments()]),
+		Flags:    v.itemsFromSDK(KindFlag, data[ldstoreimpl.Features()]),
+		Segments: v.itemsFromSDK(KindSegment, data[ldstoreimpl.Segments()]),
 	}, nil
 }
 
@@ -60,7 +60,11 @@ func (v sdkView) Get(kind Kind, key string) (Item, bool, error) {
 	if descriptor.Item == nil {
 		return Item{}, false, nil
 	}
-	return Item{Kind: kind, Key: key, Version: descriptor.Version, Object: newModelObject(descriptor.Item)}, true, nil
+	object, ok := v.modelObject(kind, key, descriptor.Item)
+	if !ok {
+		return Item{}, false, nil
+	}
+	return Item{Kind: kind, Key: key, Version: descriptor.Version, Object: object}, true, nil
 }
 
 func (v sdkView) All(kind Kind) ([]Item, error) {
@@ -73,7 +77,7 @@ func (v sdkView) All(kind Kind) ([]Item, error) {
 	if err != nil {
 		return nil, err
 	}
-	return itemsFromSDK(kind, descriptors), nil
+	return v.itemsFromSDK(kind, descriptors), nil
 }
 
 // UpdateFromChangeSet converts an SDK change set into an Update. The boolean is false for a change
@@ -126,18 +130,33 @@ func sdkKind(kind Kind) (ldstoretypes.DataKind, bool) {
 
 // itemsFromSDK converts the objects that exist. The SDK store also returns an entry for each
 // deleted object, and a view does not contain those.
-func itemsFromSDK(kind Kind, descriptors []ldstoretypes.KeyedItemDescriptor) []Item {
+func (v sdkView) itemsFromSDK(kind Kind, descriptors []ldstoretypes.KeyedItemDescriptor) []Item {
 	items := make([]Item, 0, len(descriptors))
 	for _, descriptor := range descriptors {
 		if descriptor.Item.Item == nil {
+			continue
+		}
+		object, ok := v.modelObject(kind, descriptor.Key, descriptor.Item.Item)
+		if !ok {
 			continue
 		}
 		items = append(items, Item{
 			Kind:    kind,
 			Key:     descriptor.Key,
 			Version: descriptor.Item.Version,
-			Object:  newModelObject(descriptor.Item.Item),
+			Object:  object,
 		})
 	}
 	return items
+}
+
+// modelObject wraps a store item. If the item is not a flag or a segment, modelObject logs it and
+// returns false, and the view leaves the item out.
+func (v sdkView) modelObject(kind Kind, key string, model any) (Object, bool) {
+	object, ok := newModelObject(model)
+	if !ok {
+		v.logger.Error("SDK store holds an item that is not a flag or a segment; ignoring it",
+			"kind", kind, "key", key, "type", fmt.Sprintf("%T", model))
+	}
+	return object, ok
 }

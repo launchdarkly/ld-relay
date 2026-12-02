@@ -17,9 +17,6 @@ import (
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 
-	"go.opentelemetry.io/otel/codes"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -101,9 +98,9 @@ func TestFlagCountExcludesTombstones(t *testing.T) {
 		"the flag count should match the flags in the response, not the raw store entries")
 }
 
-// TestFDv2PollOmitsItemsThatCannotBeEncoded checks that the FDv2 poll payload leaves out an item that cannot be
-// encoded, and still serves the other items with a 200.
-func TestFDv2PollOmitsItemsThatCannotBeEncoded(t *testing.T) {
+// TestFDv2PollLeavesOutStoreItemsOfTheWrongType checks that the FDv2 poll payload leaves out a store
+// item that is not a flag or a segment, and still serves the other items with a 200.
+func TestFDv2PollLeavesOutStoreItemsOfTheWrongType(t *testing.T) {
 	for _, params := range []struct {
 		name string
 		kind ldstoretypes.DataKind
@@ -134,53 +131,18 @@ func TestFDv2PollOmitsItemsThatCannotBeEncoded(t *testing.T) {
 	}
 }
 
-// TestSerializeErrorPathInPollFlagOrSegment reaches the encoding failure by storing an item that
-// cannot be encoded, and makes the same assertions.
-func TestSerializeErrorPathInPollFlagOrSegment(t *testing.T) {
-	recorder := installSpanRecorder(t)
-
-	// A channel is not a flag model, so the view cannot encode the stored item.
-	unmarshalable := ldstoretypes.KeyedItemDescriptor{
-		Key:  "bad-flag",
-		Item: ldstoretypes.ItemDescriptor{Version: 1, Item: make(chan int)},
-	}
+// TestPollFlagOrSegmentTreatsAStoreItemOfTheWrongTypeAsMissing checks that the single item endpoint
+// answers 404 for a store item that is not a flag.
+func TestPollFlagOrSegmentTreatsAStoreItemOfTheWrongTypeAsMissing(t *testing.T) {
 	store := testclient.NewFakeStore([]ldstoretypes.Collection{
-		{Kind: ldstoreimpl.Features(), Items: []ldstoretypes.KeyedItemDescriptor{unmarshalable}},
+		{Kind: ldstoreimpl.Features(), Items: []ldstoretypes.KeyedItemDescriptor{wrongTypedItem("bad-flag")}},
 	})
-
 	env := envWithStore(store)
 	req := buildPreRoutedRequest("GET", nil, make(http.Header), map[string]string{"key": "bad-flag"}, env)
 	w := &headerCountingResponseWriter{ResponseRecorder: httptest.NewRecorder()}
 
 	pollFlagOrSegment(env, dataview.KindFlag)(w, req)
 
-	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Equal(t, http.StatusNotFound, w.Code)
 	assert.Equal(t, 1, w.headerWrites, "the handler should send exactly one status")
-	assert.Zero(t, w.Body.Len())
-
-	spans := recorder.Ended()
-	serialize := requireSpan(t, spans, tracing.SpanSerializePayload)
-	assert.Equal(t, codes.Error, serialize.Status().Code)
-	assertRecordedError(t, serialize, "cannot encode")
-
-	assert.Empty(t, spansNamed(spans, tracing.SpanWriteResponse))
-	assert.Zero(t, countStarted(recorder.Started(), tracing.SpanWriteResponse))
-}
-
-// assertRecordedError checks that RecordError was called, not just SetStatus: the error has to
-// reach the span as an exception event to show up in a trace viewer.
-func assertRecordedError(t *testing.T, span sdktrace.ReadOnlySpan, containing string) {
-	t.Helper()
-	for _, event := range span.Events() {
-		if event.Name != "exception" {
-			continue
-		}
-		for _, kv := range event.Attributes {
-			if kv.Key == "exception.message" {
-				assert.Contains(t, kv.Value.AsString(), containing)
-				return
-			}
-		}
-	}
-	assert.Failf(t, "no recorded error", "span %q has no exception event; events: %v", span.Name(), span.Events())
 }

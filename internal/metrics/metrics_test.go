@@ -851,37 +851,3 @@ func assertSumValue(t *testing.T, m *metricdata.Metrics, envName string, expecte
 
 // Ignore unused import warning - context is needed for p.collectMetrics
 var _ = context.Background
-
-func TestObjectMetricsRecorderCountsOmittedObjects(t *testing.T) {
-	testWithOTel(t, func(p testWithOTelParams) {
-		recorder := p.env.NewObjectMetricsRecorder(p.instruments)
-
-		recorder.RecordOmitted("flag", "parse")
-		recorder.RecordOmitted("flag", "parse")
-		recorder.RecordOmitted("segment", "encode")
-
-		rm, err := p.collectMetrics()
-		require.NoError(t, err)
-
-		m := findMetric(rm, objectsOmittedMeasureName)
-		require.NotNil(t, m, "objects omitted metric not found")
-		sum, ok := m.Data.(metricdata.Sum[int64])
-		require.True(t, ok, "expected Sum[int64] data")
-
-		counts := map[string]int64{}
-		for _, dp := range sum.DataPoints {
-			envVal, _ := dp.Attributes.Value(envNameAttrKey)
-			assert.Equal(t, p.envName, envVal.AsString())
-			kind, _ := dp.Attributes.Value(objectKindAttrKey)
-			failure, _ := dp.Attributes.Value(objectFailureAttrKey)
-			counts[kind.AsString()+":"+failure.AsString()] = dp.Value
-		}
-		assert.Equal(t, map[string]int64{"flag:parse": 2, "segment:encode": 1}, counts)
-	})
-}
-
-func TestObjectMetricsRecorderDoesNothingWithoutOTel(t *testing.T) {
-	var recorder *ObjectMetricsRecorder
-	recorder.RecordOmitted("flag", "parse")
-	(&ObjectMetricsRecorder{}).RecordOmitted("flag", "parse")
-}

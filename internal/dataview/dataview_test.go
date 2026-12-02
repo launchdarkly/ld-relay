@@ -53,11 +53,8 @@ func storeWith() *testclient.FakeStore {
 }
 
 func viewOf(store subsystems.ReadOnlyDataStore) View {
-	return FromSDKStore(func() subsystems.ReadOnlyDataStore { return store }, noOmit)
+	return FromSDKStore(func() subsystems.ReadOnlyDataStore { return store }, slog.Default())
 }
-
-// noOmit ignores omitted items, for tests that read only good data.
-func noOmit(Item, Failure, error) {}
 
 func TestSelectorIsDefinedOnlyWithAState(t *testing.T) {
 	assert.False(t, Selector{}.Defined())
@@ -68,7 +65,7 @@ func TestSelectorIsDefinedOnlyWithAState(t *testing.T) {
 func TestJSONObjectParsesOnFirstUseAndKeepsTheResult(t *testing.T) {
 	raw := flagJSON(testFlag)
 	object := NewJSONObject(KindFlag, raw)
-	assert.Equal(t, raw, mustBytes(t, object))
+	assert.Equal(t, raw, object.Bytes())
 
 	first, err := object.Item()
 	require.NoError(t, err)
@@ -87,7 +84,7 @@ func TestJSONObjectOfAnUnknownKindHasNoModel(t *testing.T) {
 	model, err := object.Item()
 	assert.NoError(t, err)
 	assert.Nil(t, model)
-	assert.Equal(t, []byte(`{"key":"c"}`), mustBytes(t, object), "the JSON is still served")
+	assert.Equal(t, []byte(`{"key":"c"}`), object.Bytes(), "the JSON is still served")
 }
 
 func TestJSONObjectThatDoesNotParseReturnsAnError(t *testing.T) {
@@ -97,8 +94,8 @@ func TestJSONObjectThatDoesNotParseReturnsAnError(t *testing.T) {
 
 func TestModelObjectSerializesTheModel(t *testing.T) {
 	flag := testFlag
-	object := newModelObject(&flag)
-	assert.JSONEq(t, string(flagJSON(testFlag)), string(mustBytes(t, object)))
+	object := mustModelObject(t, &flag)
+	assert.JSONEq(t, string(flagJSON(testFlag)), string(object.Bytes()))
 	model, err := object.Item()
 	require.NoError(t, err)
 	assert.Same(t, &flag, model)
@@ -106,8 +103,8 @@ func TestModelObjectSerializesTheModel(t *testing.T) {
 
 func TestItemReturnsItsModelByKind(t *testing.T) {
 	flag, segment := testFlag, testSegment
-	flagItem := Item{Kind: KindFlag, Key: flag.Key, Object: newModelObject(&flag)}
-	segmentItem := Item{Kind: KindSegment, Key: segment.Key, Object: newModelObject(&segment)}
+	flagItem := Item{Kind: KindFlag, Key: flag.Key, Object: mustModelObject(t, &flag)}
+	segmentItem := Item{Kind: KindSegment, Key: segment.Key, Object: mustModelObject(t, &segment)}
 
 	parsedFlag, err := flagItem.Flag()
 	require.NoError(t, err)
@@ -129,7 +126,7 @@ func TestItemReturnsItsModelByKind(t *testing.T) {
 }
 
 func TestSDKViewWithNoStoreIsEmptyAndNotInitialized(t *testing.T) {
-	view := FromSDKStore(func() subsystems.ReadOnlyDataStore { return nil }, noOmit)
+	view := FromSDKStore(func() subsystems.ReadOnlyDataStore { return nil }, slog.Default())
 	assert.False(t, view.Initialized())
 
 	snapshot, err := view.Snapshot()
@@ -147,7 +144,7 @@ func TestSDKViewWithNoStoreIsEmptyAndNotInitialized(t *testing.T) {
 
 func TestSDKViewFollowsTheStoreItIsGiven(t *testing.T) {
 	var store subsystems.ReadOnlyDataStore
-	view := FromSDKStore(func() subsystems.ReadOnlyDataStore { return store }, noOmit)
+	view := FromSDKStore(func() subsystems.ReadOnlyDataStore { return store }, slog.Default())
 	assert.False(t, view.Initialized())
 
 	store = storeWith()
@@ -166,7 +163,7 @@ func TestSDKViewSnapshotHasTheSelectorAndEveryItem(t *testing.T) {
 	assert.Equal(t, "flag1", flag.Key)
 	assert.Equal(t, 3, flag.Version)
 	assert.False(t, flag.Deleted)
-	assert.JSONEq(t, string(flagJSON(testFlag)), string(mustBytes(t, flag.Object)))
+	assert.JSONEq(t, string(flagJSON(testFlag)), string(flag.Object.Bytes()))
 
 	require.Len(t, snapshot.Segments, 1)
 	assert.Equal(t, KindSegment, snapshot.Segments[0].Kind)
@@ -292,7 +289,7 @@ func TestUpdateFromChangeSetKeepsIntentSelectorAndOrder(t *testing.T) {
 	assert.Equal(t, "flag1", put.Key)
 	assert.Equal(t, 3, put.Version)
 	assert.False(t, put.Deleted)
-	assert.Equal(t, flagJSON(testFlag), mustBytes(t, put.Object), "the JSON is passed through unchanged")
+	assert.Equal(t, flagJSON(testFlag), put.Object.Bytes(), "the JSON is passed through unchanged")
 	flag, err := put.Flag()
 	require.NoError(t, err)
 	assert.True(t, flag.On)
@@ -338,45 +335,37 @@ func TestEvaluatorDataProviderReadsTheView(t *testing.T) {
 }
 
 // staticView is a view over a fixed set of items, for the cases an SDK store cannot produce.
-type staticView struct {
-	items   map[Kind]map[string]Item
-	omitted []string
-}
+type staticView map[Kind]map[string]Item
 
-func (v *staticView) Omit(item Item, failure Failure, _ error) {
-	v.omitted = append(v.omitted, string(item.Kind)+":"+item.Key+":"+string(failure))
-}
-
-func (v *staticView) Initialized() bool           { return true }
-func (v *staticView) Snapshot() (Snapshot, error) { return Snapshot{}, nil }
-func (v *staticView) All(Kind) ([]Item, error)    { return nil, nil }
-func (v *staticView) Get(kind Kind, key string) (Item, bool, error) {
-	item, ok := v.items[kind][key]
+func (v staticView) Initialized() bool           { return true }
+func (v staticView) Snapshot() (Snapshot, error) { return Snapshot{}, nil }
+func (v staticView) All(Kind) ([]Item, error)    { return nil, nil }
+func (v staticView) Get(kind Kind, key string) (Item, bool, error) {
+	item, ok := v[kind][key]
 	return item, ok, nil
 }
 
 func TestEvaluatorDataProviderTreatsBadItemsAsAbsent(t *testing.T) {
-	view := &staticView{items: map[Kind]map[string]Item{
+	view := staticView{
 		KindFlag:    {"bad": {Kind: KindFlag, Key: "bad", Object: NewJSONObject(KindFlag, []byte(`[`))}},
 		KindSegment: {"bad": {Kind: KindSegment, Key: "bad", Object: NewJSONObject(KindSegment, []byte(`[`))}},
-	}}
+	}
 	provider := NewEvaluatorDataProvider(view, slog.Default())
 	assert.Nil(t, provider.GetFeatureFlag("bad"))
 	assert.Nil(t, provider.GetSegment("bad"))
-	assert.Equal(t, []string{"flag:bad:parse", "segment:bad:parse"}, view.omitted)
 
 	assert.Nil(t, NewEvaluatorDataProvider(viewOf(failingStore{}), slog.Default()).GetFeatureFlag("flag1"),
 		"a store error reads as absent")
 }
 
-func mustBytes(t *testing.T, object Object) []byte {
+func mustModelObject(t *testing.T, model any) Object {
 	t.Helper()
-	raw, err := object.Bytes()
-	require.NoError(t, err)
-	return raw
+	object, ok := newModelObject(model)
+	require.True(t, ok)
+	return object
 }
 
-func TestModelObjectOfAnUnknownTypeCannotBeEncoded(t *testing.T) {
-	_, err := newModelObject("not a model").Bytes()
-	assert.ErrorContains(t, err, "cannot encode")
+func TestModelObjectAcceptsOnlyFlagsAndSegments(t *testing.T) {
+	_, ok := newModelObject("not a model")
+	assert.False(t, ok)
 }

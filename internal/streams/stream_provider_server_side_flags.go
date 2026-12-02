@@ -28,7 +28,6 @@ type serverSideFlagsOnlyStreamProvider struct {
 type serverSideFlagsOnlyEnvStreamProvider struct {
 	server   *eventsource.Server
 	channels []string
-	view     dataview.View
 	logger   *slog.Logger
 }
 
@@ -63,7 +62,7 @@ func (s *serverSideFlagsOnlyStreamProvider) RegisterV1(
 	}
 	repo := &serverSideFlagsOnlyEnvStreamRepository{view: view, logger: logger}
 	s.fdv1Server.Register(params.String(), repo)
-	envStream := &serverSideFlagsOnlyEnvStreamProvider{server: s.fdv1Server, channels: []string{params.String()}, view: view, logger: logger}
+	envStream := &serverSideFlagsOnlyEnvStreamProvider{server: s.fdv1Server, channels: []string{params.String()}, logger: logger}
 	return envStream
 }
 
@@ -77,7 +76,7 @@ func (s *serverSideFlagsOnlyStreamProvider) RegisterV2(
 	}
 	repo := &serverSideFlagsOnlyEnvStreamRepository{view: view, logger: logger}
 	s.fdv2Server.Register(params.String(), repo)
-	envStream := &serverSideFlagsOnlyEnvStreamProvider{server: s.fdv2Server, channels: []string{params.String()}, view: view, logger: logger}
+	envStream := &serverSideFlagsOnlyEnvStreamProvider{server: s.fdv2Server, channels: []string{params.String()}, logger: logger}
 	return envStream
 }
 
@@ -96,7 +95,7 @@ func (e *serverSideFlagsOnlyEnvStreamProvider) Apply(update dataview.Update) {
 
 func (e *serverSideFlagsOnlyEnvStreamProvider) makeEvents(update dataview.Update) []eventsource.Event {
 	if update.Intent == dataview.IntentFull {
-		return []eventsource.Event{MakeServerSideFlagsOnlyPutEvent(update.Changes, e.view.Omit)}
+		return []eventsource.Event{MakeServerSideFlagsOnlyPutEvent(update.Changes)}
 	}
 	var events []eventsource.Event
 	for _, change := range update.Changes {
@@ -107,9 +106,7 @@ func (e *serverSideFlagsOnlyEnvStreamProvider) makeEvents(update dataview.Update
 			events = append(events, MakeServerSideFlagsOnlyDeleteEvent(change.Key, change.Version))
 			continue
 		}
-		if event, ok := MakeServerSideFlagsOnlyPatchEvent(change, e.view.Omit); ok {
-			events = append(events, event)
-		}
+		events = append(events, MakeServerSideFlagsOnlyPatchEvent(change))
 	}
 	return events
 }
@@ -190,7 +187,7 @@ func (r *serverSideFlagsOnlyEnvStreamRepository) getReplayEvent(ctx context.Cont
 			r.logger.Error("error getting all flags", "error", err)
 			return nil, err
 		}
-		return MakeServerSideFlagsOnlyPutEvent(flags, r.view.Omit), nil
+		return MakeServerSideFlagsOnlyPutEvent(flags), nil
 	})
 
 	if err != nil {

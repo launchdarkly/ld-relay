@@ -8,7 +8,6 @@ import (
 	"github.com/launchdarkly/ld-relay/v9/config"
 	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 
-	"github.com/launchdarkly/eventsource"
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldbuilders"
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldmodel"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
@@ -73,32 +72,11 @@ func segmentItem(segment ldmodel.Segment) dataview.Item {
 		Object: dataview.NewJSONObject(dataview.KindSegment, raw)}
 }
 
-// badObject is an object that cannot be encoded.
-type badObject struct{}
-
-func (badObject) Bytes() ([]byte, error) { return nil, fakeError }
-func (badObject) Item() (any, error)     { return nil, fakeError }
-
 type mockView struct {
 	isInitializedFn func() bool
 	snapshotFn      func() (dataview.Snapshot, error)
-	omitted         []string
 
 	lock sync.Mutex
-}
-
-// Omit records the key and the failure of each omitted item.
-func (v *mockView) Omit(item dataview.Item, failure dataview.Failure, _ error) {
-	v.lock.Lock()
-	v.omitted = append(v.omitted, item.Key+":"+string(failure))
-	v.lock.Unlock()
-}
-
-// Omitted returns the key and the failure of each omitted item, in order.
-func (v *mockView) Omitted() []string {
-	v.lock.Lock()
-	defer v.lock.Unlock()
-	return append([]string(nil), v.omitted...)
 }
 
 func newMockView() *mockView {
@@ -178,9 +156,6 @@ type simpleMockStore struct {
 	segments    []dataview.Item
 }
 
-// Omit does nothing. A test that checks omitted items uses mockView.
-func (s simpleMockStore) Omit(dataview.Item, dataview.Failure, error) {}
-
 func (s simpleMockStore) Initialized() bool {
 	return s.initialized
 }
@@ -228,16 +203,4 @@ func makeMockStore(
 		}
 	}
 	return ret
-}
-
-// noOmit ignores omitted items, for tests that encode only good data.
-func noOmit(dataview.Item, dataview.Failure, error) {}
-
-// mustPatch returns the patch event, and panics if the item cannot be encoded. The tests encode
-// only good data.
-func mustPatch(event eventsource.Event, ok bool) eventsource.Event {
-	if !ok {
-		panic("item cannot be encoded")
-	}
-	return event
 }

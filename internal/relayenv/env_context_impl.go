@@ -90,9 +90,6 @@ type EnvContextImplParams struct {
 
 type envContextImpl struct {
 	mu sync.RWMutex
-	// objectMetrics counts the objects that the serving code leaves out of responses. It is set
-	// before the SDK client starts, so no object reaches omitObject before then.
-	objectMetrics *metrics.ObjectMetricsRecorder
 	// client is the environment's single SDK client. A key rotation re-keys this client in place
 	// rather than building a replacement. A rotation builds one only when there is no client. So an
 	// environment never holds two data systems and never holds two copies of the environment's data.
@@ -250,7 +247,7 @@ func NewEnvContext(
 	}
 	wrapper := datadestination.NewDataDesinationWrapper(envStreamUpdates)
 	envContext.wrapper = wrapper
-	envContext.view = dataview.FromSDKStore(wrapper.GetReadOnlyStore, envContext.omitObject)
+	envContext.view = dataview.FromSDKStore(wrapper.GetReadOnlyStore, envLogger)
 
 	envStreams := streams.NewEnvStreams(
 		params.StreamProviders,
@@ -300,9 +297,6 @@ func NewEnvContext(
 	}
 
 	envContext.metricsEnv = em
-	if em != nil {
-		envContext.objectMetrics = em.NewObjectMetricsRecorder(params.MetricsManager.GetInstruments())
-	}
 
 	// Create an EventMetrics recorder for the event dispatchers to use when reporting
 	// internal metrics like dropped events. This must be done after the EnvironmentManager
@@ -1145,13 +1139,6 @@ func (u *envContextStreamUpdates) handleBigSegments(changes []dataview.Item) {
 			return
 		}
 	}
-}
-
-// omitObject logs and counts an object that the serving code leaves out of a response.
-func (c *envContextImpl) omitObject(item dataview.Item, failure dataview.Failure, err error) {
-	c.logger.Error("cannot use an object; leaving it out of the response",
-		"kind", item.Kind, "key", item.Key, "failure", failure, "error", err)
-	c.objectMetrics.RecordOmitted(string(item.Kind), string(failure))
 }
 
 func (u *envContextStreamUpdates) Apply(update dataview.Update) {
