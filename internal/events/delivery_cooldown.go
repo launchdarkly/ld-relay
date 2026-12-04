@@ -31,6 +31,7 @@ type deliveryCooldownTracker struct {
 	consecutiveSuccesses int
 	windowEnd            time.Time
 	epoch                int
+	warnedThisWindow     bool
 }
 
 func newDeliveryCooldownTracker(nowFn func() time.Time) *deliveryCooldownTracker {
@@ -67,6 +68,15 @@ func (c *deliveryCooldownTracker) remaining() time.Duration {
 	return 0
 }
 
+// takeDiscardWarning reports whether this is the first call since the current window opened, so
+// the first discard of each window can be logged more prominently than the rest, along with how
+// much of the window is left.
+func (c *deliveryCooldownTracker) takeDiscardWarning() (bool, time.Duration) {
+	first := !c.warnedThisWindow
+	c.warnedThisWindow = true
+	return first, c.remaining()
+}
+
 // recordSuccess records a successful delivery. The retry state resets only after
 // cooldownResetThreshold consecutive successes. It returns true when this success is the first probe
 // after a window ended.
@@ -74,7 +84,7 @@ func (c *deliveryCooldownTracker) recordSuccess(token windowToken) (resumed bool
 	if !c.isCurrent(token) {
 		return false
 	}
-	if c.inCooldown() { // COVERAGE: defensive; a current token cannot originate inside a window
+	if c.inCooldown() { // COVERAGE: defensive; an outcome with a current token cannot arrive inside a window
 		return false
 	}
 	if !c.windowEnd.IsZero() {
@@ -103,7 +113,7 @@ func (c *deliveryCooldownTracker) recordFailure(token windowToken) {
 	if !c.isCurrent(token) {
 		return
 	}
-	if c.inCooldown() { // COVERAGE: defensive; a current token cannot originate inside a window
+	if c.inCooldown() { // COVERAGE: defensive; an outcome with a current token cannot arrive inside a window
 		return
 	}
 	if !c.windowEnd.IsZero() {
@@ -126,11 +136,12 @@ func (c *deliveryCooldownTracker) recordUnexpectedFailure(token windowToken) (ti
 	if !c.isCurrent(token) {
 		return 0, false
 	}
-	if c.inCooldown() { // COVERAGE: defensive; a current token cannot originate inside a window
+	if c.inCooldown() { // COVERAGE: defensive; an outcome with a current token cannot arrive inside a window
 		return 0, false
 	}
 	c.attempts++
 	c.epoch++
+	c.warnedThisWindow = false
 	window := cooldownMaxDelay
 	// Compare against the ceiling scaled down rather than the base scaled up, so the shift cannot
 	// overflow. (A shift of 63 or more would always be clamped anyway.)
@@ -151,6 +162,7 @@ func (c *deliveryCooldownTracker) clear() {
 	c.windowEnd = time.Time{}
 	c.attempts = 0
 	c.consecutiveSuccesses = 0
+	c.warnedThisWindow = false
 }
 
 // syncCooldown is a deliveryCooldownTracker guarded by a mutex, with the same methods, so tokens
@@ -194,10 +206,10 @@ func (s *syncCooldown) recordUnexpectedFailure(token windowToken) (time.Duration
 	return s.t.recordUnexpectedFailure(token)
 }
 
-func (s *syncCooldown) remaining() time.Duration {
+func (s *syncCooldown) takeDiscardWarning() (bool, time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.t.remaining()
+	return s.t.takeDiscardWarning()
 }
 
 func (s *syncCooldown) clear() {

@@ -150,6 +150,25 @@ func TestCooldownResumeReportedOnlyOnce(t *testing.T) {
 	assert.False(t, tr.recordSuccess(tr.beginDelivery())) // only reported once
 }
 
+func TestCooldownDiscardWarningOncePerWindow(t *testing.T) {
+	c := newFakeClock()
+	tr := newDeliveryCooldownTracker(c.Now)
+	tr.recordUnexpectedFailure(tr.beginDelivery())
+	c.Advance(time.Minute)
+
+	first, remaining := tr.takeDiscardWarning()
+	assert.True(t, first, "the first discard in a window warns")
+	assert.Equal(t, 4*time.Minute, remaining)
+	first, _ = tr.takeDiscardWarning()
+	assert.False(t, first, "later discards in the same window do not")
+
+	c.Advance(4*time.Minute + time.Second)
+	tr.recordUnexpectedFailure(tr.beginDelivery())
+	first, remaining = tr.takeDiscardWarning()
+	assert.True(t, first, "a new window warns again")
+	assert.Equal(t, 10*time.Minute, remaining)
+}
+
 func TestSyncCooldownInCooldown(t *testing.T) {
 	c := newFakeClock()
 	s := newSyncCooldown(c.Now)
@@ -199,7 +218,7 @@ func TestSyncCooldownConcurrentOutcomes(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			if s.inCooldown() {
-				_ = s.remaining()
+				_, _ = s.takeDiscardWarning()
 				return
 			}
 			token := s.beginDelivery()

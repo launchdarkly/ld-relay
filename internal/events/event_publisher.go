@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
@@ -98,9 +97,8 @@ type HTTPEventPublisher struct {
 	// unexpected delivery failure (such as an invalid SDK key) it opens a bounded, self-recovering
 	// backoff window instead of disabling delivery permanently. nowFn is its clock, overridable in
 	// tests.
-	cooldown                *syncCooldown
-	nowFn                   func() time.Time
-	warnedDiscardThisWindow atomic.Bool // limits the in-window discard warning to once per cooldown window
+	cooldown *syncCooldown
+	nowFn    func() time.Time
 
 	queues          map[EventPayloadMetadata]*publisherQueue
 	capacity        int
@@ -371,8 +369,9 @@ func (p *HTTPEventPublisher) flush() {
 			// A cooldown window is open: discard this batch with no delivery attempt, and record it on
 			// the dedicated discard counter rather than as a failed send.
 			p.eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{DiscardedInCooldown: true})
-			remaining := p.cooldown.remaining().Round(time.Second)
-			if p.warnedDiscardThisWindow.CompareAndSwap(false, true) {
+			first, remaining := p.cooldown.takeDiscardWarning()
+			remaining = remaining.Round(time.Second)
+			if first {
 				p.logger.Warn("discarding events while event delivery is cooling down after an unexpected failure", "count", count, "remaining", remaining)
 			} else {
 				p.logger.Debug("discarding events while event delivery is cooling down after an unexpected failure", "count", count, "remaining", remaining)
@@ -427,7 +426,6 @@ func (p *HTTPEventPublisher) flush() {
 			case result.IsUnexpectedFailure():
 				eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{StatusCode: result.StatusCode})
 				if window, opened := p.cooldown.recordUnexpectedFailure(windowToken); opened {
-					p.warnedDiscardThisWindow.Store(false)
 					p.logger.Warn("pausing event delivery after an unexpected failure (for example an invalid SDK key); it will resume automatically", "cooldown", window.Round(time.Second))
 				}
 			default:

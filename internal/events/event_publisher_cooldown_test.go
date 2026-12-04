@@ -46,6 +46,20 @@ func (h *countingFlipHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) 
 	w.WriteHeader(s)
 }
 
+func (h *countingFlipHandler) count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hits
+}
+
+// cooldownState reads the publisher's cooldown under its lock. Outcomes are recorded on delivery
+// goroutines after the metrics, so tests that step the clock wait on this rather than on the counts.
+func cooldownState(p *HTTPEventPublisher) (attempts, streak int, remaining time.Duration) {
+	p.cooldown.mu.Lock()
+	defer p.cooldown.mu.Unlock()
+	return p.cooldown.t.attempts, p.cooldown.t.consecutiveSuccesses, p.cooldown.t.remaining()
+}
+
 func (h *countingFlipHandler) setStatus(s int) {
 	h.mu.Lock()
 	h.status = s
@@ -221,8 +235,8 @@ func TestHTTPEventPublisherCooldownDiscardWarnsOncePerWindow(t *testing.T) {
 			_, failed, _ := rec.counts()
 			return failed > failedBefore
 		}, 2*time.Second, 10*time.Millisecond, "the probe after the window should be attempted")
-		// The flag is reset just after the window opens, so a discard racing that reset can log at
-		// debug and the warning comes on the next discard instead.
+		// The flag is reset under the cooldown's lock as the window opens, so the new window's first
+		// discard warns exactly once.
 		assert.Eventually(t, func() bool {
 			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
 			publisher.Flush()
@@ -333,6 +347,132 @@ func TestHTTPEventPublisherCooldownMultiQueueFlushOpensSingleWindow(t *testing.T
 		publisher.Flush()
 		assert.Eventually(t, func() bool { sent, _, _ := rec.counts(); return sent >= 1 }, 2*time.Second, 10*time.Millisecond,
 			"resumes just past the single 5-minute window, proving the ladder stepped once, not once per queue")
+	})
+}
+
+// The publisher steps the ladder through the tracker: 5 minutes, 10 minutes after a failed probe,
+// and back to 5 minutes once two consecutive deliveries succeed.
+func TestHTTPEventPublisherCooldownLadderSteps(t *testing.T) {
+	clock := newFakeClock()
+	h := &countingFlipHandler{status: http.StatusUnauthorized}
+
+	httphelpers.WithServer(h, func(server *httptest.Server) {
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
+			OptionBaseURI(server.URL),
+			optionCooldownNow{now: clock.Now})
+		defer publisher.Close()
+
+		deliver := func() {
+			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
+			publisher.Flush()
+		}
+		expectWindow := func(attempts int, window time.Duration) {
+			assert.Eventually(t, func() bool {
+				a, _, r := cooldownState(publisher)
+				return a == attempts && r == window
+			}, 2*time.Second, 10*time.Millisecond, "expected a %s window after %d failed probes", window, attempts)
+		}
+		expectStreak := func(streak int) {
+			assert.Eventually(t, func() bool {
+				_, s, _ := cooldownState(publisher)
+				return s == streak
+			}, 2*time.Second, 10*time.Millisecond, "expected %d consecutive successes", streak)
+		}
+
+		deliver()
+		expectWindow(1, 5*time.Minute)
+
+		clock.Advance(5*time.Minute + time.Second)
+		deliver()
+		expectWindow(2, 10*time.Minute)
+
+		clock.Advance(10*time.Minute + time.Second)
+		h.setStatus(http.StatusAccepted)
+		deliver()
+		expectStreak(1)
+		deliver()
+		expectStreak(2)
+		attempts, _, _ := cooldownState(publisher)
+		assert.Equal(t, 0, attempts, "two consecutive successes reset the ladder")
+
+		h.setStatus(http.StatusUnauthorized)
+		deliver()
+		expectWindow(1, 5*time.Minute)
+	})
+}
+
+// A 413 drops only the oversized payload: one attempt, no retry, no window, and the next payload
+// is delivered.
+func TestHTTPEventPublisherPayloadTooLargeDoesNotCooldown(t *testing.T) {
+	clock := newFakeClock()
+	rec := &testEventMetrics{}
+	h := &countingFlipHandler{status: http.StatusRequestEntityTooLarge}
+
+	httphelpers.WithServer(h, func(server *httptest.Server) {
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
+			OptionBaseURI(server.URL),
+			OptionEventMetrics{EventMetrics: rec},
+			optionCooldownNow{now: clock.Now})
+		defer publisher.Close()
+
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"e1"`))
+		publisher.Flush()
+		assert.Eventually(t, func() bool { _, failed, _ := rec.counts(); return failed >= 1 }, 2*time.Second, 10*time.Millisecond)
+		status, _ := rec.lastFailedStatus()
+		assert.Equal(t, http.StatusRequestEntityTooLarge, status)
+		assert.Never(t, func() bool { return h.count() > 1 }, 300*time.Millisecond, 30*time.Millisecond,
+			"a 413 must not be retried")
+		_, _, remaining := cooldownState(publisher)
+		assert.Equal(t, time.Duration(0), remaining, "a 413 must not open a cooldown window")
+
+		h.setStatus(http.StatusAccepted)
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"e2"`))
+		publisher.Flush()
+		assert.Eventually(t, func() bool { sent, _, _ := rec.counts(); return sent >= 1 }, 2*time.Second, 10*time.Millisecond,
+			"delivery continues after a 413")
+		_, _, discarded := rec.counts()
+		assert.Equal(t, 0, discarded)
+	})
+}
+
+// After a window ends, a flush that fans out to several failing queues is one probe round: the
+// ladder steps once, to 10 minutes, not once per queue.
+func TestHTTPEventPublisherCooldownMultiQueueProbeStepsLadderOnce(t *testing.T) {
+	clock := newFakeClock()
+	rec := &testEventMetrics{}
+	h := &countingFlipHandler{status: http.StatusUnauthorized}
+	tags := []string{"a", "b", "c", "d", "e"}
+
+	httphelpers.WithServer(h, func(server *httptest.Server) {
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
+			OptionBaseURI(server.URL),
+			OptionEventMetrics{EventMetrics: rec},
+			optionCooldownNow{now: clock.Now})
+		defer publisher.Close()
+
+		flushAll := func() {
+			for _, tag := range tags {
+				publisher.Publish(EventPayloadMetadata{Tags: tag}, json.RawMessage(`"x"`))
+			}
+			publisher.Flush()
+		}
+
+		expectWindow := func(attempts int, window time.Duration, failedTotal int) {
+			assert.Eventually(t, func() bool {
+				_, failed, _ := rec.counts()
+				a, _, r := cooldownState(publisher)
+				return failed >= failedTotal && a == attempts && r == window
+			}, 2*time.Second, 10*time.Millisecond, "expected a %s window after %d failed probe rounds", window, attempts)
+			// The rest of the round's outcomes are stale, so the ladder must not step again.
+			assert.Never(t, func() bool { a, _, _ := cooldownState(publisher); return a != attempts }, 200*time.Millisecond, 20*time.Millisecond)
+		}
+
+		flushAll()
+		expectWindow(1, 5*time.Minute, len(tags))
+
+		clock.Advance(5*time.Minute + time.Second)
+		flushAll()
+		expectWindow(2, 10*time.Minute, 2*len(tags))
 	})
 }
 
