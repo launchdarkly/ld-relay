@@ -72,11 +72,22 @@ func getEnvIDFromMetadataFileName(filename string) config.EnvironmentID {
 //
 // It verifies the checksum, but does not try to read the individual environment data until you call
 // GetEnvironmentMetadata or GetEnvironmentSDKData.
+//
+// On success the caller owns the temporary directory and must call Close. On failure the directory has
+// already been removed.
 func newArchiveReader(filePath string) (*archiveReader, error) {
 	dirPath, err := os.MkdirTemp("", "ld-relay-")
 	if err != nil {
-		return nil, err // COVERAGE: can't cause this condition in unit tests (unexpected OS error)
+		return nil, err
 	}
+	succeeded := false
+	defer func() {
+		// The file monitor retries a failed load, so a directory left behind here would accumulate in
+		// TMPDIR for as long as the archive stays invalid.
+		if !succeeded {
+			_ = os.RemoveAll(dirPath)
+		}
+	}()
 	if err := readCompressedArchive(filePath, dirPath); err != nil {
 		if err := readUncompressedArchive(filePath, dirPath); err != nil {
 			return nil, err
@@ -94,6 +105,7 @@ func newArchiveReader(filePath string) (*archiveReader, error) {
 	if !bytes.Equal(expectedChecksum, actualChecksum) {
 		return nil, errChecksumDoesNotMatch(hex.EncodeToString(expectedChecksum), hex.EncodeToString(actualChecksum))
 	}
+	succeeded = true
 	return &archiveReader{
 		dirPath:        dirPath,
 		environmentIDs: envIDs,

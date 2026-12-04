@@ -2,6 +2,7 @@ package filedata
 
 import (
 	"os"
+	"path/filepath"
 	"sort"
 	"testing"
 
@@ -154,4 +155,66 @@ func verifyAllEnvironmentData(t *testing.T, ar *archiveReader) {
 		sdkData, err := ar.GetEnvironmentSDKData(te.id())
 		verifyEnvironmentSDKData(t, te, sdkData)
 	}
+}
+
+func TestFailedReadRemovesTempDir(t *testing.T) {
+	// The file monitor retries a failed load, so any directory left behind by a failure accumulates in
+	// TMPDIR for as long as the archive stays invalid.
+	cases := []struct {
+		name  string
+		write func(t *testing.T, filePath string)
+	}{
+		{"malformed archive", func(_ *testing.T, filePath string) { writeMalformedArchive(filePath) }},
+		{"missing checksum file", func(t *testing.T, filePath string) {
+			writeArchive(t, filePath, false, removeChecksumFileFromArchive, allTestEnvs...)
+		}},
+		{"checksum mismatch", func(t *testing.T, filePath string) {
+			writeArchive(t, filePath, true, makeChecksumFileInvalidInArchive, allTestEnvs...)
+		}},
+		{"file not found", func(_ *testing.T, _ string) {}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			t.Setenv("TMPDIR", tempDir)
+			filePath := filepath.Join(t.TempDir(), "archive.tar")
+			c.write(t, filePath)
+
+			_, err := newArchiveReader(filePath)
+			require.Error(t, err)
+			requireNoArchiveTempDirs(t, tempDir)
+		})
+	}
+}
+
+func TestErrorWhenTempDirCannotBeCreated(t *testing.T) {
+	helpers.WithTempFile(func(filePath string) {
+		writeArchive(t, filePath, false, nil, allTestEnvs...)
+		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+
+		_, err := newArchiveReader(filePath)
+		require.Error(t, err)
+	})
+}
+
+func TestCloseRemovesTempDir(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("TMPDIR", tempDir)
+	filePath := filepath.Join(t.TempDir(), "archive.tar")
+	writeArchive(t, filePath, false, nil, allTestEnvs...)
+
+	ar, err := newArchiveReader(filePath)
+	require.NoError(t, err)
+	matches, _ := filepath.Glob(filepath.Join(tempDir, "ld-relay-*"))
+	require.Len(t, matches, 1)
+
+	ar.Close()
+	requireNoArchiveTempDirs(t, tempDir)
+}
+
+func requireNoArchiveTempDirs(t *testing.T, tempDir string) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(tempDir, "ld-relay-*"))
+	require.NoError(t, err)
+	require.Empty(t, matches, "archive reader left temporary directories behind")
 }

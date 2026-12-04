@@ -3,6 +3,7 @@ package filedata
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -296,5 +297,90 @@ func TestRefusedEnvironmentIsRetriedWhenACorrectedFileKeepsTheSameVersion(t *tes
 
 		p.expectEnvironmentsUpdated(testEnv1a.withoutSDKData())
 		p.expectReloaded()
+	})
+}
+
+func countLogMessages(mockLog *logtest.MockHandler, level slog.Level, substr string) int {
+	n := 0
+	for _, m := range mockLog.Messages(level) {
+		if strings.Contains(m, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestUnchangedInvalidFileIsNotReloadedOnEveryTick(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("TMPDIR", tempDir)
+	archiveManagerTest(t, func(filePath string) {
+		writeArchive(t, filePath, false, nil, testEnv1, testEnv2)
+	}, func(p archiveManagerTestParams) {
+		require.NoError(t, p.archiveManagerError)
+		p.expectEnvironmentsAdded(testEnv1, testEnv2)
+
+		writeMalformedArchive(p.filePath)
+		// Poll tightly so that the ticks below all fall well inside the retry delay.
+		require.Eventually(t, func() bool {
+			return countLogMessages(p.mockLog, slog.LevelWarn, "data file reload failed") > 0
+		}, 5*time.Second, time.Millisecond)
+
+		// Ten monitoring ticks, a third of the retry delay. Each extra attempt would expand the archive
+		// again.
+		time.Sleep(testMonitoringInterval * 10)
+		assert.Equal(t, 1, countLogMessages(p.mockLog, slog.LevelWarn, "data file reload failed"))
+		requireNoArchiveTempDirs(t, tempDir)
+		p.requireNoMoreMessages()
+	})
+}
+
+func TestFileIsReloadedWhenNonAtomicCopyCompletes(t *testing.T) {
+	archiveManagerTest(t, func(filePath string) {
+		writeArchive(t, filePath, false, nil, testEnv1, testEnv2)
+	}, func(p archiveManagerTestParams) {
+		require.NoError(t, p.archiveManagerError)
+		p.expectEnvironmentsAdded(testEnv1, testEnv2)
+
+		testEnv1a := testEnv1.withMetadataChange().withSDKDataChange()
+		fullPath := filepath.Join(t.TempDir(), "full.tar")
+		writeArchive(t, fullPath, false, nil, testEnv1a, testEnv2)
+		full, err := os.ReadFile(fullPath)
+		require.NoError(t, err)
+
+		// The copy is caught partway through: the manager sees an incomplete file and fails to load it.
+		require.NoError(t, os.WriteFile(p.filePath, full[:len(full)/2], 0o600))
+		requireLogMessage(t, p.mockLog, slog.LevelWarn, "data file reload failed")
+
+		// The copy finishes in place, which changes the file's size.
+		require.NoError(t, os.WriteFile(p.filePath, full, 0o600))
+
+		p.expectEnvironmentsUpdated(testEnv1a)
+		p.expectReloaded()
+	})
+}
+
+func TestUnchangedFileIsRetriedAfterFailureUnrelatedToFile(t *testing.T) {
+	// A load can fail for reasons that have nothing to do with the file, such as TMPDIR being full.
+	// The file does not change again, so only the periodic retry can pick it up.
+	archiveManagerTest(t, func(filePath string) {
+		writeArchive(t, filePath, false, nil, testEnv1, testEnv2)
+	}, func(p archiveManagerTestParams) {
+		require.NoError(t, p.archiveManagerError)
+		p.expectEnvironmentsAdded(testEnv1, testEnv2)
+
+		testEnv1a := testEnv1.withMetadataChange().withSDKDataChange()
+		stagedPath := p.filePath + ".staged"
+		writeArchive(t, stagedPath, false, nil, testEnv1a, testEnv2)
+
+		missingTempDir := filepath.Join(t.TempDir(), "missing")
+		t.Setenv("TMPDIR", missingTempDir)
+		require.NoError(t, os.Rename(stagedPath, p.filePath))
+		requireLogMessage(t, p.mockLog, slog.LevelWarn, "data file reload failed")
+
+		require.NoError(t, os.Mkdir(missingTempDir, 0o700))
+
+		p.expectEnvironmentsUpdated(testEnv1a)
+		p.expectReloaded()
+		assert.True(t, p.mockLog.HasMessage(slog.LevelInfo, "retrying data file load"))
 	})
 }
