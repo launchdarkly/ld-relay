@@ -500,6 +500,38 @@ func TestRecordEventsFailedSend(t *testing.T) {
 	})
 }
 
+// A batch discarded by the event-delivery cooldown made no request at all, so it must be recorded on
+// the dedicated dropped_cooldown counter (environment-keyed, no status), never on the failed-send
+// counter where it would read as a real delivery failure.
+func TestRecordEventsFailedSendDiscardedInCooldown(t *testing.T) {
+	testWithOTel(t, func(p testWithOTelParams) {
+		recorder := p.env.NewEventMetricsRecorder(p.instruments)
+
+		recorder.RecordEventsFailedSend(4, ldevents.EventSendFailureMetadata{DiscardedInCooldown: true})
+
+		rm, err := p.collectMetrics()
+		require.NoError(t, err)
+
+		dc := findMetric(rm, eventsDroppedCooldownMeasureName)
+		require.NotNil(t, dc, "dropped_cooldown metric not found")
+		sum, ok := dc.Data.(metricdata.Sum[int64])
+		require.True(t, ok, "expected Sum[int64] data")
+		require.NotEmpty(t, sum.DataPoints)
+		dp := sum.DataPoints[0]
+		assert.Equal(t, int64(4), dp.Value)
+
+		// It carries only environment attributes: a cooldown discard was never a request, so it has
+		// no status code and no error.type.
+		_, ok = dp.Attributes.Value(httpResponseStatusAttrKey)
+		assert.False(t, ok, "a cooldown discard must not carry a status code")
+		_, ok = dp.Attributes.Value(errorTypeAttrKey)
+		assert.False(t, ok, "a cooldown discard must not carry error.type")
+
+		// And it must not be counted as a failed send.
+		assert.Nil(t, findMetric(rm, eventsFailedMeasureName), "a cooldown discard must not land on the failed-send counter")
+	})
+}
+
 // A send that failed before any response reports 0 in the metadata. Publishing that as a status code
 // would invent a response that never arrived, so the status code is omitted and the failure is reported
 // through the unclassified error.type value instead.

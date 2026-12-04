@@ -13,15 +13,16 @@ import (
 
 const (
 	// Metric instrument names.
-	connMeasureName            = "http.server.active_requests"
-	requestsMeasureName        = "launchdarkly.relay.requests"
-	requestDurationMeasureName = "http.server.request.duration"
-	eventsReceivedMeasureName  = "launchdarkly.relay.events.received.size"
-	eventsSentMeasureName      = "launchdarkly.relay.events.sent"
-	eventsSentSizeMeasureName  = "launchdarkly.relay.events.sent.size"
-	eventsFailedMeasureName    = "launchdarkly.relay.events.failed"
-	eventsDroppedMeasureName   = "launchdarkly.relay.events.dropped"
-	eventsPendingMeasureName   = "launchdarkly.relay.events.pending"
+	connMeasureName                  = "http.server.active_requests"
+	requestsMeasureName              = "launchdarkly.relay.requests"
+	requestDurationMeasureName       = "http.server.request.duration"
+	eventsReceivedMeasureName        = "launchdarkly.relay.events.received.size"
+	eventsSentMeasureName            = "launchdarkly.relay.events.sent"
+	eventsSentSizeMeasureName        = "launchdarkly.relay.events.sent.size"
+	eventsFailedMeasureName          = "launchdarkly.relay.events.failed"
+	eventsDroppedMeasureName         = "launchdarkly.relay.events.dropped"
+	eventsPendingMeasureName         = "launchdarkly.relay.events.pending"
+	eventsDroppedCooldownMeasureName = "launchdarkly.relay.events.dropped_cooldown"
 
 	// The initialization-delivery limiter instruments. They are active only when the
 	// [Concurrency] limit is configured.

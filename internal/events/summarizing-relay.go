@@ -146,15 +146,26 @@ func (er *eventSummarizingRelay) flush() { //nolint:unused // used only in tests
 
 func (er *eventSummarizingRelay) replaceCredential(newCredential credential.SDKCredential) {
 	er.lock.Lock()
-	if reflect.TypeOf(newCredential) == reflect.TypeOf(er.authKey) {
-		er.authKey = newCredential
-		for metadata, queue := range er.queues {
-			// See comment on makeEventSender() about why we create a new one in this situation.
-			sender := makeEventSender(er.httpClient, er.baseURI, er.remotePath, er.baseHeaders, newCredential, metadata, er.logger)
-			queue.eventSender.setWrapped(sender)
-		}
+	if er.queues == nil || reflect.TypeOf(newCredential) != reflect.TypeOf(er.authKey) {
+		er.lock.Unlock()
+		return
+	}
+	er.authKey = newCredential
+	retired := er.queues
+	er.queues = make(map[EventPayloadMetadata]*eventSummarizingRelayQueue)
+	for metadata, queue := range retired {
+		// See comment on makeEventSender() about why we create a new one in this situation.
+		sender := makeEventSender(er.httpClient, er.baseURI, er.remotePath, er.baseHeaders, newCredential, metadata, er.logger)
+		queue.eventSender.setWrapped(sender)
 	}
 	er.lock.Unlock()
+
+	// Close flushes and waits for deliveries in progress, so it runs off the caller's goroutine.
+	go func() {
+		for _, queue := range retired {
+			_ = queue.eventProcessor.Close()
+		}
+	}()
 }
 
 func (er *eventSummarizingRelay) dispatchEvent(
