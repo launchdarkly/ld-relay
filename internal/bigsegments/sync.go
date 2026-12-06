@@ -265,9 +265,16 @@ func (s *defaultBigSegmentSynchronizer) recordFailure(err error) {
 	}
 }
 
-func (s *defaultBigSegmentSynchronizer) sync(isRetry bool) error {
+func (s *defaultBigSegmentSynchronizer) sync(isRetry bool) (err error) {
 	s.logger.Debug("polling for big segment updates")
 	segmentsUpdated := make(segmentChangesSummary)
+	// Patches that were applied to the store before a failure have already advanced the cursor,
+	// so a retry will not see them again. Report them to listeners before returning the error.
+	defer func() {
+		if err != nil {
+			s.notifySegmentsUpdated(segmentsUpdated)
+		}
+	}()
 	for {
 	SyncLoop:
 		for {
@@ -276,6 +283,7 @@ func (s *defaultBigSegmentSynchronizer) sync(isRetry bool) error {
 				return nil
 			default:
 				done, updates, err := s.poll()
+				segmentsUpdated.addAll(updates)
 				if err != nil {
 					return err
 				}
@@ -283,7 +291,6 @@ func (s *defaultBigSegmentSynchronizer) sync(isRetry bool) error {
 					s.logger.Warn("re-established connection")
 					isRetry = false
 				}
-				segmentsUpdated.addAll(updates)
 				if done {
 					break SyncLoop
 				}
@@ -297,10 +304,10 @@ func (s *defaultBigSegmentSynchronizer) sync(isRetry bool) error {
 		defer stream.Close()
 
 		done, updates, err := s.poll()
+		segmentsUpdated.addAll(updates)
 		if err != nil {
 			return err
 		}
-		segmentsUpdated.addAll(updates)
 		if !done {
 			continue
 		}
@@ -313,6 +320,7 @@ func (s *defaultBigSegmentSynchronizer) sync(isRetry bool) error {
 		}
 
 		s.notifySegmentsUpdated(segmentsUpdated)
+		segmentsUpdated = make(segmentChangesSummary)
 
 		return s.consumeStream(stream)
 	}
@@ -436,10 +444,12 @@ func (s *defaultBigSegmentSynchronizer) consumeStream(stream *es.Stream) error {
 
 			s.logger.Debug("received update(s) from stream")
 			applyPatchResult, err := s.applyPatches([]byte(event.Data()))
+			// Patches applied before an error have already advanced the cursor, so report them
+			// even when returning the error.
+			s.notifySegmentsUpdated(applyPatchResult.segmentsUpdated)
 			if err != nil {
 				return err
 			}
-			s.notifySegmentsUpdated(applyPatchResult.segmentsUpdated)
 			if applyPatchResult.patchesAppliedCount < applyPatchResult.totalPatchesCount {
 				return nil // forces a restart if we got an out-of-order patch
 			}

@@ -1,6 +1,7 @@
 package bigsegments
 
 import (
+	"errors"
 	"net/http/httptest"
 	"sort"
 	"sync"
@@ -820,4 +821,75 @@ func TestSyncStaysOnNormalDelaysAfterCertificateFailure(t *testing.T) {
 		"a certificate failure is a transport failure, so it must stay on the normal delays")
 	assert.False(t, mockLog.HasMessage(slog.LevelError, "synchronization failed"),
 		"a transport failure logs at warn, not error")
+}
+
+// failingStoreMock fails applyPatch for one chosen segment ID, after earlier patches have
+// already been applied (and the cursor advanced).
+type failingStoreMock struct {
+	*bigSegmentStoreMock
+	failSegmentID string
+}
+
+func (s *failingStoreMock) applyPatch(patch bigSegmentPatch) (bool, error) {
+	if patch.SegmentID == s.failSegmentID {
+		return false, errors.New("store failure")
+	}
+	return s.bigSegmentStoreMock.applyPatch(patch)
+}
+
+func TestSyncNotifiesSegmentsPatchedBeforePollStoreError(t *testing.T) {
+	// The first patch of a poll response is applied (cursor advances) and the second one fails.
+	// The first patch's segment must still be reported, since a retry will not see it again.
+	mockLogger, _ := logtest.NewMockLogger()
+
+	patch1 := newPatchBuilder("segment1.g1", "1", "").build()
+	patch2 := newPatchBuilder("segment2.g1", "2", "1").build()
+
+	pollHandler := httphelpers.SequentialHandler(
+		httphelpers.HandlerWithJSONResponse([]bigSegmentPatch{patch1, patch2}, nil),
+		httphelpers.HandlerWithResponse(500, nil, nil),
+	)
+
+	httphelpers.WithServer(pollHandler, func(pollServer *httptest.Server) {
+		storeMock := &failingStoreMock{bigSegmentStoreMock: newBigSegmentStoreMock(), failSegmentID: "segment2.g1"}
+
+		segmentSync := newDefaultBigSegmentSynchronizer(sharedtest.MakeBasicHTTPConfig(), storeMock,
+			pollServer.URL, pollServer.URL, config.EnvironmentID("env-xyz"), testSDKKey, mockLogger, "")
+		segmentSync.retryStrategy = fastRetryStrategy()
+		defer segmentSync.Close()
+		segmentSync.Start()
+
+		requirePatch(t, storeMock.bigSegmentStoreMock, patch1)
+		requireUpdates(t, segmentSync.SegmentUpdatesCh(), []string{"segment1"})
+	})
+}
+
+func TestSyncNotifiesSegmentsPatchedBeforeStreamStoreError(t *testing.T) {
+	// Same as above, but the failure happens while applying a patch event from the stream.
+	mockLogger, _ := logtest.NewMockLogger()
+
+	patch1 := newPatchBuilder("segment1.g1", "1", "").build()
+	patch2 := newPatchBuilder("segment2.g1", "2", "1").build()
+
+	pollHandler := httphelpers.SequentialHandler(
+		httphelpers.HandlerWithJSONResponse([]bigSegmentPatch{}, nil),
+		httphelpers.HandlerWithJSONResponse([]bigSegmentPatch{}, nil),
+		httphelpers.HandlerWithResponse(500, nil, nil),
+	)
+	sseHandler, _ := httphelpers.SSEHandler(makePatchEvent(patch1, patch2))
+
+	httphelpers.WithServer(pollHandler, func(pollServer *httptest.Server) {
+		httphelpers.WithServer(sseHandler, func(streamServer *httptest.Server) {
+			storeMock := &failingStoreMock{bigSegmentStoreMock: newBigSegmentStoreMock(), failSegmentID: "segment2.g1"}
+
+			segmentSync := newDefaultBigSegmentSynchronizer(sharedtest.MakeBasicHTTPConfig(), storeMock,
+				pollServer.URL, streamServer.URL, config.EnvironmentID("env-xyz"), testSDKKey, mockLogger, "")
+			segmentSync.retryStrategy = fastRetryStrategy()
+			defer segmentSync.Close()
+			segmentSync.Start()
+
+			requirePatch(t, storeMock.bigSegmentStoreMock, patch1)
+			requireUpdates(t, segmentSync.SegmentUpdatesCh(), []string{"segment1"})
+		})
+	})
 }
