@@ -3,6 +3,7 @@ package filedata
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -273,14 +274,15 @@ func TestUnchangedInvalidFileIsNotReExtractedOnEveryTick(t *testing.T) {
 		p.expectEnvironmentsAdded(testEnv1)
 
 		writeMalformedArchive(p.filePath)
+		// Poll tightly so that the ticks below all fall well inside the retry delay.
+		require.Eventually(t, func() bool {
+			return countLogMessages(p.mockLog, ldlog.Warn, "file is invalid") > 0
+		}, 5*time.Second, time.Millisecond)
 
-		requireLogMessage(t, p.mockLog, ldlog.Warn, "file is invalid")
-
-		time.Sleep(testMonitoringInterval * 20)
-		failureCount := countLogMessages(p.mockLog, ldlog.Warn, "file is invalid")
-		time.Sleep(testMonitoringInterval * 20)
-
-		assert.Equal(t, failureCount, countLogMessages(p.mockLog, ldlog.Warn, "file is invalid"))
+		// Ten monitoring ticks, a third of the retry delay. Each extra attempt would expand the archive
+		// again.
+		time.Sleep(testMonitoringInterval * 10)
+		assert.Equal(t, 1, countLogMessages(p.mockLog, ldlog.Warn, "file is invalid"))
 		assert.Equal(t, 0, countTempArchiveDirs(t, tempDirPath))
 
 		// A subsequent change to the file must still be picked up.
@@ -317,13 +319,38 @@ func TestFileUpdatedWithEnvironmentWhoseEnvIDDoesNotMatchFileName(t *testing.T) 
 			renameEnvFilesInArchive(dirPath, testEnv1.id(), "rogue", testEnv2.id())
 		}, testEnv1, testEnv2)
 
-		// The mismatched entry is skipped, so the environment it was previously loaded as is torn
-		// down under the identity that it was registered with.
+		// The mismatched entry is skipped, so testEnv1 is no longer in the file and is removed. This
+		// does not show which ID the delete uses: the map key and params.EnvID are both testEnv1's here.
 		msg := p.requireMessage()
 		require.NotNil(t, msg.delete)
 		assert.Equal(t, testEnv1.id(), msg.delete.EnvironmentID)
 		p.mockLog.AssertMessageMatch(t, true, ldlog.Warn,
 			regexp.QuoteMeta(fmt.Sprintf(logMsgEnvHasWrongID, testEnv1.id(), "rogue")))
+	})
+}
+
+func TestUnchangedFileIsRetriedAfterFailureUnrelatedToFile(t *testing.T) {
+	// A load can fail for reasons that have nothing to do with the file, such as TMPDIR being full.
+	// The file does not change again, so only the periodic retry can pick it up.
+	archiveManagerTest(t, func(filePath string) {
+		writeArchive(t, filePath, false, nil, testEnv1)
+	}, func(p archiveManagerTestParams) {
+		require.NoError(t, p.archiveManagerError)
+		p.expectEnvironmentsAdded(testEnv1)
+
+		testEnv1a := testEnv1.withMetadataChange().withSDKDataChange()
+		stagedPath := p.filePath + ".staged"
+		writeArchive(t, stagedPath, false, nil, testEnv1a)
+
+		missingTempDir := filepath.Join(t.TempDir(), "missing")
+		t.Setenv("TMPDIR", missingTempDir)
+		require.NoError(t, os.Rename(stagedPath, p.filePath))
+		requireLogMessage(t, p.mockLog, ldlog.Warn, "file is invalid")
+
+		require.NoError(t, os.Mkdir(missingTempDir, 0o700))
+
+		p.expectEnvironmentsUpdated(testEnv1a)
+		requireLogMessage(t, p.mockLog, ldlog.Info, "Retrying data file")
 	})
 }
 

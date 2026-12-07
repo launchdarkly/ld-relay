@@ -16,7 +16,8 @@ const (
 	logMsgMonitoringStarted          = "Monitoring data file %s for changes (every %s) (size=%d, mtime=%s)"
 	logMsgReloadFileStatNotFound     = "Data file stat failed; file %s not found"
 	logMsgReloadFileStatUnknownError = "Data file stat failed: %v"
-	logMsgReloadError                = "Data file reload failed; file is invalid or possibly incomplete (error: %s)"
+	logMsgReloadError                = "Data file reload failed; file is invalid or possibly incomplete (error: %s); retrying in %s if the file does not change"
+	logMsgRetryingLoad               = "Retrying data file %s after an earlier load failure"
 	logMsgFileChanged                = "Data file %s has changed (size=%d, mtime=%s)"
 	logMsgFileNotChanged             = "Data file %s has not changed (size=%d, mtime=%s)"
 )
