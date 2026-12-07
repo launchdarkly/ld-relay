@@ -2,6 +2,7 @@ package filedata
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"log/slog"
 
+	"github.com/launchdarkly/ld-relay/v9/config"
 	"github.com/launchdarkly/ld-relay/v9/internal/logging/logtest"
 )
 
@@ -383,4 +385,52 @@ func TestUnchangedFileIsRetriedAfterFailureUnrelatedToFile(t *testing.T) {
 		p.expectReloaded()
 		assert.True(t, p.mockLog.HasMessage(slog.LevelInfo, "retrying data file load"))
 	})
+}
+
+func TestStartWithEnvironmentWhoseEnvIDDoesNotMatchFileName(t *testing.T) {
+	archiveManagerTest(t, func(filePath string) {
+		writeArchive(t, filePath, false, func(dirPath string) {
+			renameEnvFilesInArchive(dirPath, testEnv1.id(), "rogue", testEnv2.id())
+		}, testEnv1, testEnv2)
+	}, func(p archiveManagerTestParams) {
+		require.NoError(t, p.archiveManagerError)
+
+		p.expectEnvironmentsAdded(testEnv2)
+		requireMismatchWarning(t, p.mockLog, testEnv1.id(), "rogue")
+	})
+}
+
+func TestFileUpdatedWithEnvironmentWhoseEnvIDDoesNotMatchFileName(t *testing.T) {
+	archiveManagerTest(t, func(filePath string) {
+		writeArchive(t, filePath, false, nil, testEnv1, testEnv2)
+	}, func(p archiveManagerTestParams) {
+		require.NoError(t, p.archiveManagerError)
+
+		p.expectEnvironmentsAdded(testEnv1, testEnv2)
+
+		writeAtomicArchive(t, p.filePath, false, func(dirPath string) {
+			renameEnvFilesInArchive(dirPath, testEnv1.id(), "rogue", testEnv2.id())
+		}, testEnv1, testEnv2)
+
+		// The mismatched entry is skipped, so the environment it was previously loaded as is torn
+		// down under the identity that it was registered with.
+		msg := p.requireMessage()
+		require.NotNil(t, msg.delete)
+		assert.Equal(t, testEnv1.id(), msg.delete.EnvironmentID)
+		p.requireNoMoreMessages()
+		requireMismatchWarning(t, p.mockLog, testEnv1.id(), "rogue")
+	})
+}
+
+func requireMismatchWarning(t *testing.T, mockLog *logtest.MockHandler, envID, fileNameEnvID config.EnvironmentID) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		for _, e := range mockLog.EntriesForLevel(slog.LevelWarn) {
+			if strings.Contains(e.Message, "did not match the archive file name") &&
+				fmt.Sprint(e.Attrs["envId"]) == string(envID) && fmt.Sprint(e.Attrs["fileNameEnvId"]) == string(fileNameEnvID) {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 10*time.Millisecond, "wanted envId mismatch warning for %s/%s", envID, fileNameEnvID)
 }

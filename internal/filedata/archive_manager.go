@@ -168,6 +168,14 @@ func (am *ArchiveManager) updatedArchive(ar *archiveReader) {
 			am.logger.Error("found invalid data for environment; skipping this environment", "envID", envID)
 			continue
 		}
+		if envMetadata.params.EnvID != envID {
+			// The environment is registered under the ID inside the file, but tracked and later deleted
+			// under the ID from the file name. If they differed, a reload that dropped the file would
+			// delete the wrong ID and leave the registered environment behind.
+			am.logger.Warn("ignoring environment data whose envId did not match the archive file name",
+				"envId", envMetadata.params.EnvID, "fileNameEnvId", envID)
+			continue
+		}
 		envName := envMetadata.params.Identifiers.GetDisplayName()
 		delete(unusedEnvs, envID)
 		if old, found := am.lastKnownEnvs[envID]; found {
@@ -222,9 +230,10 @@ func (am *ArchiveManager) updatedArchive(ar *archiveReader) {
 	}
 	for envID, envData := range unusedEnvs {
 		// Delete any environments that are no longer in the file
-		am.logger.Info("removed environment", "envID", envID, "envName", envData.params.Identifiers.GetDisplayName())
+		// Delete under the ID the environment was registered with, not the map key.
+		am.logger.Info("removed environment", "envID", envData.params.EnvID, "envName", envData.params.Identifiers.GetDisplayName())
 		delete(am.lastKnownEnvs, envID)
-		am.handler.DeleteEnvironment(envID)
+		am.handler.DeleteEnvironment(envData.params.EnvID)
 	}
 }
 
