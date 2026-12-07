@@ -447,6 +447,48 @@ func TestAnUnrecognizedScopeErrorChangesNothing(t *testing.T) {
 	assert.True(t, hasSelector)
 }
 
+// A scope error with no defined effect still answers a presentation. The credential is
+// refused, so it frees its slot and is retried.
+func TestAnErrorWithNoDefinedEffectAnswersAPresentation(t *testing.T) {
+	for _, code := range []string{wire.ErrorInternal, "some-future-code"} {
+		t.Run(code, func(t *testing.T) {
+			f := newFixture(t)
+			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.connect(wire.Welcome{})
+
+			f.deliver(scopeError("sdk-viewA", code))
+			assert.Equal(t, Refused, f.state("sdk-viewA"))
+			f.now = f.now.Add(retryExtendedInitialDelay)
+			assert.Equal(t, added("sdk-viewA"), f.reconcile())
+		})
+	}
+}
+
+// An error read as the answer can be stale, from an earlier registration of the credential.
+// The true answer then follows as a full transfer, which opens the scope. A resume after the
+// error is ignored, because the error discarded the selector it would resume from.
+func TestOnlyAFullTransferFollowsAnErrorThatAnsweredAPresentation(t *testing.T) {
+	for _, code := range []string{wire.ErrorVerificationUnavailable, wire.ErrorInvalidKey} {
+		t.Run(code, func(t *testing.T) {
+			f := newFixture(t)
+			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.connect(wire.Welcome{})
+			f.deliver(scopeError("sdk-viewA", code))
+			before := f.state("sdk-viewA")
+
+			resume := intent("sdk-viewA", true)
+			resume.IntentCode = wire.IntentTransferChanges
+			f.deliver(resume)
+			assert.Equal(t, before, f.state("sdk-viewA"), "a resume is ignored")
+
+			f.hydrate("sdk-viewA", "sel-1")
+			assert.Equal(t, Synced, f.state("sdk-viewA"))
+			_, servable := f.registry.Servable("sdk-viewA")
+			assert.True(t, servable)
+		})
+	}
+}
+
 // A scope-tagged message for a credential that is not presented is ignored.
 func TestMessagesForACredentialNotPresentedAreIgnored(t *testing.T) {
 	f := newFixture(t)
@@ -493,6 +535,42 @@ func TestTheRootsRevocationDestroysItsScope(t *testing.T) {
 	assert.False(t, servable)
 	_, servable = f.registry.Servable("sdk-viewA")
 	assert.True(t, servable, "a sibling scope is untouched")
+}
+
+// The root cannot change during a session. A revocation applies to the root the hello named,
+// even after configuration has moved to a new root, as in a key rotation.
+func TestTheRootsRevocationAppliesToTheRootTheHelloNamed(t *testing.T) {
+	f := newFixture(t)
+	f.registry.SetDesired("sdk-old", want("sdk-old", "sdk-new"))
+	f.connect(wire.Welcome{})
+	f.hydrate("sdk-old", "sel-1")
+	f.hydrate("sdk-new", "sel-2")
+
+	f.registry.SetDesired("sdk-new", []Desired{{Key: "sdk-old", Expires: f.now.Add(time.Minute)}, {Key: "sdk-new"}})
+	f.deliver(wire.Goodbye{T: wire.TypeGoodbye, Code: wire.GoodbyeRootRevoked})
+	assert.Equal(t, Rejected, f.state("sdk-old"))
+	assert.Equal(t, Synced, f.state("sdk-new"))
+	_, servable := f.registry.Servable("sdk-new")
+	assert.True(t, servable, "the new root's scope is untouched")
+	assert.Contains(t, f.objects.Scopes(), "sdk-new")
+}
+
+// A served credential that is refused keeps its slot until its retry is due. Otherwise a
+// credential that was never served takes the slot, and the served one stays frozen.
+func TestARefusedServedCredentialKeepsItsSlot(t *testing.T) {
+	f := newFixture(t)
+	f.registry.SetDesired("sdk-env", want("sdk-a"))
+	f.connect(wire.Welcome{MaxScopes: 1})
+	f.hydrate("sdk-a", "sel-1")
+	f.deliver(session.Disconnected{})
+
+	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b"))
+	assert.Equal(t, []wire.HelloScope{{Key: "sdk-a", State: "sel-1"}}, f.connect(wire.Welcome{MaxScopes: 1}))
+	f.deliver(scopeError("sdk-a", wire.ErrorVerificationUnavailable))
+	assert.Empty(t, f.reconcile(), "the refused credential keeps its slot")
+
+	f.now = f.now.Add(retryInitialDelay)
+	assert.Equal(t, added("sdk-a"), f.reconcile())
 }
 
 // With more credentials than the advertised bound, the handshake presents those already
@@ -730,6 +808,9 @@ func TestOnlyTrafficForAPresentedCredentialIsAdmitted(t *testing.T) {
 		"server-intent": func(scope string) any {
 			return wire.ServerIntent{T: wire.TypeServerIntent, Scope: scope, IntentCode: wire.IntentTransferFull, Unfiltered: &unfiltered}
 		},
+		"resume server-intent": func(scope string) any {
+			return wire.ServerIntent{T: wire.TypeServerIntent, Scope: scope, IntentCode: wire.IntentTransferChanges, Unfiltered: &unfiltered}
+		},
 		"error": func(scope string) any { return scopeError(scope, wire.ErrorInvalidKey) },
 		"ref": func(scope string) any {
 			return wire.Ref{T: wire.TypeRef, Scope: scope, Kind: store.KindFlag, Key: "f1"}
@@ -752,27 +833,27 @@ func TestOnlyTrafficForAPresentedCredentialIsAdmitted(t *testing.T) {
 		{"presented, awaiting its answer", func(f *fixture) {
 			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
-		}, []string{"server-intent", "error"}},
+		}, []string{"server-intent", "resume server-intent", "error"}},
 		{"hydrating", func(f *fixture) {
 			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 			f.deliver(intent("sdk-viewA", false))
-		}, []string{"server-intent", "error", "ref", "ref-delete", "ref-batch", "payload-transferred"}},
+		}, []string{"server-intent", "resume server-intent", "error", "ref", "ref-delete", "ref-batch", "payload-transferred"}},
 		{"synced", func(f *fixture) {
 			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 			f.hydrate("sdk-viewA", "sel-1")
-		}, []string{"server-intent", "error", "ref", "ref-delete", "ref-batch", "payload-transferred"}},
+		}, []string{"server-intent", "resume server-intent", "error", "ref", "ref-delete", "ref-batch", "payload-transferred"}},
 		{"refused", func(f *fixture) {
 			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 			f.deliver(scopeError("sdk-viewA", wire.ErrorVerificationUnavailable))
-		}, []string{"error"}},
+		}, []string{"server-intent", "error"}},
 		{"rejected", func(f *fixture) {
 			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 			f.deliver(scopeError("sdk-viewA", wire.ErrorInvalidKey))
-		}, nil},
+		}, []string{"server-intent"}},
 		{"off the wire after a disconnect", func(f *fixture) {
 			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})

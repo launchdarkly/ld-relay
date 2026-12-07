@@ -26,14 +26,16 @@ const (
 	// Synced means the scope has received a cursor on this connection.
 	Synced
 
-	// Refused means the server could not decide: a verification outage or a resource bound.
-	// The credential stays presented but is not held. The membership is kept and only the
+	// Refused means the server answered with an error that does not destroy the scope: a
+	// verification outage, a resource bound, or a code with no defined effect. The credential
+	// stays presented but is not held. The membership is kept and only the
 	// selector is discarded, so the credential's SDKs keep being served.
 	Refused
 
 	// Rejected means the server destroyed the registration: the credential failed
 	// verification or was revoked. The membership and the selector are discarded, and the
-	// credential is not on the wire until the relay presents it again.
+	// credential is not on the wire until the relay presents it again, or until a full
+	// transfer shows that the error was stale.
 	Rejected
 )
 
@@ -140,6 +142,14 @@ func (s *scope) wants(now time.Time) bool {
 		return false
 	}
 	return s.desired.Expires.IsZero() || now.Before(s.desired.Expires)
+}
+
+// reservesSlot reports whether a credential that holds no slot keeps one for its retry. A
+// refused credential that is served keeps its slot until its retry is due. Otherwise a
+// credential that was never served takes the slot, and the served one stays frozen for the
+// rest of the connection.
+func (s *scope) reservesSlot(now time.Time) bool {
+	return s.state == Refused && s.servable && now.Before(s.retryAt)
 }
 
 // destroysScope reports whether a scope-tagged error code means the server destroyed the

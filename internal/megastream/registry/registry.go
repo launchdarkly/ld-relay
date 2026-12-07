@@ -71,6 +71,10 @@ type Registry struct {
 	// what the base scope may carry, and it contributes no content unless it is also wanted
 	// as a scope in its own right.
 	root string
+	// sessionRoot is the root the latest hello named. The root cannot change during a
+	// session, so a revocation applies to this credential and not to a root that
+	// configuration set later.
+	sessionRoot string
 	// maxScopes is the bound the server advertised on an earlier session, or zero for none.
 	// It is remembered across connections, because the protocol expects a relay to cap what
 	// it presents rather than discover the limit one rejection at a time.
@@ -164,6 +168,7 @@ func (r *Registry) helloLocked() (string, []wire.HelloScope) {
 		}
 		scopes = append(scopes, entry)
 	}
+	r.sessionRoot = r.root
 	return r.root, scopes
 }
 
@@ -201,10 +206,15 @@ func (r *Registry) boundLocked(candidates []string, occupied int) []string {
 //   - Hydrating or synced: everything. The server holds the scope.
 //   - Presented, awaiting its answer: only server-intent and error, which are the two
 //     possible answers.
-//   - Refused: only error. The server already answered that it does not hold the scope, so
-//     an intent can only be stale, and a destroying error still has to discard the retained
-//     membership.
+//   - Refused: error, and a server-intent that is a full transfer. A destroying error still
+//     has to discard the retained membership.
+//   - Rejected: only a server-intent that is a full transfer.
 //   - Anything else, or a credential the registry does not know: nothing.
+//
+// An error that Relay reads as the answer can be stale, from an earlier registration of the
+// same credential. The true answer then follows, and it is always a full transfer, because a
+// registration carries no selector. A resume intent after an error is never legitimate: the
+// error discarded the selector it would resume from.
 //
 // The rule drops what arrives for an earlier registration of the same credential after a
 // scope-remove, and anything a faulty server sends for a credential that was never presented.
@@ -227,10 +237,18 @@ func (r *Registry) Admits(msg any) bool {
 		return answer
 	case Refused:
 		_, isError := msg.(wire.ErrorMessage)
-		return isError
+		return isError || isFullTransfer(msg)
+	case Rejected:
+		return isFullTransfer(msg)
 	default:
 		return false
 	}
+}
+
+// isFullTransfer reports whether a message is a server-intent that sends the whole scope.
+func isFullTransfer(msg any) bool {
+	intent, ok := msg.(wire.ServerIntent)
+	return ok && intent.IntentCode == wire.IntentTransferFull
 }
 
 // scopeOf returns the scope a message is tagged with, or "" for one that names no scope. It
@@ -300,7 +318,8 @@ func (r *Registry) onDisconnectedLocked() {
 
 // onIntentLocked records that the server opened a scope. A scope-tagged message for a
 // credential that is not presented is ignored. It can only be one emitted before a withdrawal
-// that the server has not processed yet.
+// that the server has not processed yet. After an error answered the presentation, only a full
+// transfer opens the scope. That error was stale, and the full transfer is the true answer.
 func (r *Registry) onIntentLocked(intent wire.ServerIntent) {
 	sc := r.scopes[intent.Scope]
 	if sc == nil {
@@ -309,6 +328,10 @@ func (r *Registry) onIntentLocked(intent wire.ServerIntent) {
 	switch sc.state {
 	case Presented, Hydrating, Synced:
 		sc.state = Hydrating
+	case Refused, Rejected:
+		if isFullTransfer(intent) {
+			sc.state = Hydrating
+		}
 	}
 }
 
@@ -341,13 +364,24 @@ func (r *Registry) onErrorLocked(report wire.ErrorMessage) {
 		return
 	}
 
+	held := sc.state == Hydrating || sc.state == Synced
 	switch {
+	case held && !destroysScope(report.Code) && !refusesScope(report.Code):
+		// On a held scope, a code with no defined effect is informational. Guessing that it
+		// destroys the scope would over-evict, and the protocol gates any code whose effect
+		// matters on a capability.
+		r.logger.Info("MegaStream reported a scope-level error",
+			"scope", masked(report.Scope), "code", report.Code, "message", report.Message)
+
 	case destroysScope(report.Code):
 		r.destroyLocked(report.Scope, sc, report.Code)
 		r.logger.Warn("MegaStream rejected a credential",
 			"scope", masked(report.Scope), "code", report.Code)
 
-	case refusesScope(report.Code):
+	default:
+		// Any other error for a credential the server does not hold is the answer to its
+		// presentation, whatever the code. The server does not register the credential, so
+		// it is a refusal.
 		sc.state = Refused
 		sc.lastError = report.Code
 		r.scheduleRetryLocked(sc, report.Code)
@@ -357,12 +391,6 @@ func (r *Registry) onErrorLocked(report wire.ErrorMessage) {
 		r.store.DiscardState(report.Scope)
 		r.logger.Warn("MegaStream refused a credential",
 			"scope", masked(report.Scope), "code", report.Code)
-
-	default:
-		// An unrecognized code is informational. Guessing that it destroys the scope would
-		// over-evict, and the protocol gates any code whose effect matters on a capability.
-		r.logger.Info("MegaStream reported a scope-level error",
-			"scope", masked(report.Scope), "code", report.Code, "message", report.Message)
 	}
 }
 
@@ -373,9 +401,10 @@ func (r *Registry) onGoodbyeLocked(goodbye wire.Goodbye) {
 	if goodbye.Code != wire.GoodbyeRootRevoked {
 		return
 	}
-	r.logger.Error("the MegaStream root credential was revoked", "scope", masked(r.root))
-	if sc := r.scopes[r.root]; sc != nil && sc.state.presented() {
-		r.destroyLocked(r.root, sc, wire.ErrorScopeRevoked)
+	root := r.sessionRoot
+	r.logger.Error("the MegaStream root credential was revoked", "scope", masked(root))
+	if sc := r.scopes[root]; sc != nil && sc.state.presented() {
+		r.destroyLocked(root, sc, wire.ErrorScopeRevoked)
 	}
 }
 
@@ -442,7 +471,7 @@ func (r *Registry) plan() []action {
 	occupied := 0
 	for key, sc := range r.scopes {
 		if sc.wants(now) {
-			if sc.state.occupiesSlot() {
+			if sc.state.occupiesSlot() || sc.reservesSlot(now) {
 				occupied++
 			}
 			continue
