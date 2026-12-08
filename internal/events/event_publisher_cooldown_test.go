@@ -13,22 +13,15 @@ import (
 	"github.com/launchdarkly/ld-relay/v9/config"
 	"github.com/launchdarkly/ld-relay/v9/internal/logging/logtest"
 
+	ldevents "github.com/launchdarkly/go-sdk-events/v3"
 	"github.com/launchdarkly/go-test-helpers/v3/httphelpers"
 
 	"github.com/stretchr/testify/assert"
 )
 
-// optionCooldownNow overrides the publisher's cooldown clock so tests can drive cooldown windows
-// deterministically without waiting real time.
-type optionCooldownNow struct{ now func() time.Time }
-
-//nolint:unparam // the error result is required by the OptionType interface
-func (o optionCooldownNow) apply(p *HTTPEventPublisher) error {
-	if o.now != nil {
-		p.nowFn = o.now
-	}
-	return nil
-}
+// The cooldown's ladder, reset threshold, and window timing are covered by go-sdk-events' tests of
+// DeliveryCooldownTracker. These tests cover how the publisher uses the tracker: which outcomes
+// reach it, what a flush does in a window, one token per flush, and resetting on rotation.
 
 // countingFlipHandler is an events endpoint whose status code can be flipped mid-test, and which
 // counts the delivery attempts it actually received.
@@ -50,14 +43,6 @@ func (h *countingFlipHandler) count() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.hits
-}
-
-// cooldownState reads the publisher's cooldown under its lock. Outcomes are recorded on delivery
-// goroutines after the metrics, so tests that step the clock wait on this rather than on the counts.
-func cooldownState(p *HTTPEventPublisher) (attempts, streak int, remaining time.Duration) {
-	p.cooldown.mu.Lock()
-	defer p.cooldown.mu.Unlock()
-	return p.cooldown.t.attempts, p.cooldown.t.consecutiveSuccesses, p.cooldown.t.remaining()
 }
 
 func (h *countingFlipHandler) setStatus(s int) {
@@ -112,16 +97,115 @@ func (m *testEventMetrics) lastFailedStatus() (int, bool) {
 	return m.failedStatus[len(m.failedStatus)-1], true
 }
 
-func TestHTTPEventPublisherCooldownBacksOffAndResumes(t *testing.T) {
-	clock := newFakeClock()
+// recordingCooldown is a real cooldown tracker that also records each delivery outcome the
+// publisher reports to it, with the token it was reported under.
+type recordingCooldown struct {
+	*ldevents.DeliveryCooldownTracker
+	mu       sync.Mutex
+	issued   []ldevents.WindowToken
+	outcomes []recordedOutcome
+}
+
+type recordedOutcome struct {
+	kind  string
+	token ldevents.WindowToken
+}
+
+func newRecordingCooldown() *recordingCooldown {
+	return &recordingCooldown{DeliveryCooldownTracker: ldevents.NewDeliveryCooldownTracker()}
+}
+
+func (r *recordingCooldown) BeginDelivery() ldevents.WindowToken {
+	token := r.DeliveryCooldownTracker.BeginDelivery()
+	r.mu.Lock()
+	r.issued = append(r.issued, token)
+	r.mu.Unlock()
+	return token
+}
+
+func (r *recordingCooldown) record(kind string, token ldevents.WindowToken) {
+	r.mu.Lock()
+	r.outcomes = append(r.outcomes, recordedOutcome{kind, token})
+	r.mu.Unlock()
+}
+
+func (r *recordingCooldown) RecordSuccess(token ldevents.WindowToken) bool {
+	r.record("success", token)
+	return r.DeliveryCooldownTracker.RecordSuccess(token)
+}
+
+func (r *recordingCooldown) RecordFailure(token ldevents.WindowToken) {
+	r.record("failure", token)
+	r.DeliveryCooldownTracker.RecordFailure(token)
+}
+
+func (r *recordingCooldown) RecordUnexpectedFailure(token ldevents.WindowToken) (time.Duration, bool) {
+	r.record("unexpected", token)
+	return r.DeliveryCooldownTracker.RecordUnexpectedFailure(token)
+}
+
+// lastOutcome reports the most recent outcome and whether its token is the most recently issued one.
+func (r *recordingCooldown) lastOutcome() (kind string, latestToken bool, count int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.outcomes) == 0 {
+		return "", false, 0
+	}
+	last := r.outcomes[len(r.outcomes)-1]
+	return last.kind, len(r.issued) > 0 && last.token == r.issued[len(r.issued)-1], len(r.outcomes)
+}
+
+// optionCooldown makes the publisher use the given cooldown tracker.
+type optionCooldown struct{ cooldown deliveryCooldown }
+
+//nolint:unparam // the error result is required by the OptionType interface
+func (o optionCooldown) apply(p *HTTPEventPublisher) error {
+	p.cooldown = o.cooldown
+	return nil
+}
+
+// Each delivery's outcome reaches the tracker as the matching record call, with the token issued
+// for that flush: a success, a recoverable failure (503), and an unexpected failure (401).
+func TestHTTPEventPublisherRecordsEachOutcomeOnTheTracker(t *testing.T) {
+	cooldown := newRecordingCooldown()
+	h := &countingFlipHandler{}
+
+	httphelpers.WithServer(h, func(server *httptest.Server) {
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
+			OptionBaseURI(server.URL),
+			optionCooldown{cooldown: cooldown})
+		defer publisher.Close()
+
+		for i, c := range []struct {
+			status int
+			kind   string
+		}{
+			{http.StatusAccepted, "success"},
+			{http.StatusServiceUnavailable, "failure"},
+			{http.StatusUnauthorized, "unexpected"},
+		} {
+			h.setStatus(c.status)
+			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
+			publisher.Flush()
+			assert.Eventually(t, func() bool {
+				_, _, count := cooldown.lastOutcome()
+				return count == i+1
+			}, 5*time.Second, 10*time.Millisecond, "the HTTP %d delivery's outcome should be recorded", c.status)
+			kind, latestToken, _ := cooldown.lastOutcome()
+			assert.Equal(t, c.kind, kind, "HTTP %d", c.status)
+			assert.True(t, latestToken, "HTTP %d's outcome is reported under its flush's token", c.status)
+		}
+	})
+}
+
+func TestHTTPEventPublisherCooldownDiscardsDuringWindow(t *testing.T) {
 	rec := &testEventMetrics{}
 	h := &countingFlipHandler{status: http.StatusUnauthorized}
 
 	httphelpers.WithServer(h, func(server *httptest.Server) {
 		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
 			OptionBaseURI(server.URL),
-			OptionEventMetrics{EventMetrics: rec},
-			optionCooldownNow{now: clock.Now})
+			OptionEventMetrics{EventMetrics: rec})
 		defer publisher.Close()
 
 		// First delivery gets a 401: recorded as a real failed send, and it opens a cooldown window.
@@ -142,29 +226,18 @@ func TestHTTPEventPublisherCooldownBacksOffAndResumes(t *testing.T) {
 			_, _, discarded := rec.counts()
 			return discarded > 0
 		}, 2*time.Second, 10*time.Millisecond, "events should be discarded while delivery is cooling down")
-
-		// Fix the endpoint and let the window elapse: delivery resumes on its own (not permanently disabled).
-		h.setStatus(http.StatusAccepted)
-		clock.Advance(90 * time.Minute)
-		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"afterWindow"`))
-		publisher.Flush()
-		assert.Eventually(t, func() bool {
-			sent, _, _ := rec.counts()
-			return sent >= 1
-		}, 2*time.Second, 10*time.Millisecond, "delivery should resume after the cooldown window elapses")
+		assert.Equal(t, 1, h.count(), "a discarded batch makes no delivery attempt")
 	})
 }
 
-func TestHTTPEventPublisherCooldownClearedOnCredentialRotation(t *testing.T) {
-	clock := newFakeClock()
+func TestHTTPEventPublisherCooldownResetOnCredentialRotation(t *testing.T) {
 	rec := &testEventMetrics{}
 	h := &countingFlipHandler{status: http.StatusUnauthorized}
 
 	httphelpers.WithServer(h, func(server *httptest.Server) {
 		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
 			OptionBaseURI(server.URL),
-			OptionEventMetrics{EventMetrics: rec},
-			optionCooldownNow{now: clock.Now})
+			OptionEventMetrics{EventMetrics: rec})
 		defer publisher.Close()
 
 		// Drive into cooldown.
@@ -175,8 +248,8 @@ func TestHTTPEventPublisherCooldownClearedOnCredentialRotation(t *testing.T) {
 			return discarded > 0
 		}, 2*time.Second, 10*time.Millisecond, "should enter cooldown after the 401")
 
-		// Rotating the credential fixes the key and must clear the cooldown immediately, without
-		// advancing the clock, so a success here can only mean the window was cleared, not expired.
+		// Rotating the credential fixes the key and must reset the cooldown immediately; the window is
+		// minutes long, so a success here can only mean it was reset, not that it expired.
 		h.setStatus(http.StatusAccepted)
 		publisher.ReplaceCredential(config.SDKKey("new-key"))
 		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"afterRotation"`))
@@ -184,13 +257,12 @@ func TestHTTPEventPublisherCooldownClearedOnCredentialRotation(t *testing.T) {
 		assert.Eventually(t, func() bool {
 			sent, _, _ := rec.counts()
 			return sent >= 1
-		}, 2*time.Second, 10*time.Millisecond, "credential rotation should clear the cooldown and let delivery resume at once")
+		}, 2*time.Second, 10*time.Millisecond, "credential rotation should reset the cooldown and let delivery resume at once")
 	})
 }
 
 // The first in-window discard warns and the rest log at debug, until the next window opens.
 func TestHTTPEventPublisherCooldownDiscardWarnsOncePerWindow(t *testing.T) {
-	clock := newFakeClock()
 	rec := &testEventMetrics{}
 	h := &countingFlipHandler{status: http.StatusUnauthorized}
 	logger, logs := logtest.NewMockLogger()
@@ -209,8 +281,7 @@ func TestHTTPEventPublisherCooldownDiscardWarnsOncePerWindow(t *testing.T) {
 	httphelpers.WithServer(h, func(server *httptest.Server) {
 		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), logger,
 			OptionBaseURI(server.URL),
-			OptionEventMetrics{EventMetrics: rec},
-			optionCooldownNow{now: clock.Now})
+			OptionEventMetrics{EventMetrics: rec})
 		defer publisher.Close()
 
 		discard := func(atLeast int) {
@@ -226,17 +297,16 @@ func TestHTTPEventPublisherCooldownDiscardWarnsOncePerWindow(t *testing.T) {
 		discard(3)
 		assert.Equal(t, 1, countWarnings(), "only the first discard in a window warns")
 
-		// The window elapses, the probe 401s again and opens a new window, which warns again.
-		clock.Advance(6 * time.Minute)
+		// A rotation to a key the endpoint also rejects resets the cooldown, and the next delivery's
+		// 401 opens a new window, which warns again.
 		_, failedBefore, _ := rec.counts()
+		publisher.ReplaceCredential(config.SDKKey("also-rejected"))
 		assert.Eventually(t, func() bool {
 			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"probe"`))
 			publisher.Flush()
 			_, failed, _ := rec.counts()
 			return failed > failedBefore
-		}, 2*time.Second, 10*time.Millisecond, "the probe after the window should be attempted")
-		// The flag is reset under the cooldown's lock as the window opens, so the new window's first
-		// discard warns exactly once.
+		}, 2*time.Second, 10*time.Millisecond, "the first delivery after the rotation should be attempted")
 		assert.Eventually(t, func() bool {
 			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
 			publisher.Flush()
@@ -264,7 +334,6 @@ func (m *rotatingEventMetrics) RecordEventsFailedSend(count int, metadata EventS
 // A credential replaced part way through a flush must not let a later queue in that flush, still
 // sending with the old key, open a new window against the new key.
 func TestHTTPEventPublisherCooldownRotationMidFlushDoesNotReopenWindow(t *testing.T) {
-	clock := newFakeClock()
 	const newKey = "new-key"
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == newKey {
@@ -278,8 +347,7 @@ func TestHTTPEventPublisherCooldownRotationMidFlushDoesNotReopenWindow(t *testin
 	httphelpers.WithServer(h, func(server *httptest.Server) {
 		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
 			OptionBaseURI(server.URL),
-			OptionEventMetrics{EventMetrics: rec},
-			optionCooldownNow{now: clock.Now})
+			OptionEventMetrics{EventMetrics: rec})
 		defer publisher.Close()
 
 		// The old key is rejected, opening a window.
@@ -296,123 +364,58 @@ func TestHTTPEventPublisherCooldownRotationMidFlushDoesNotReopenWindow(t *testin
 		assert.Eventually(t, func() bool { _, failed, _ := rec.counts(); return failed >= 2 }, 2*time.Second, 10*time.Millisecond,
 			"the queue after the rotation should be sent with the old key")
 
-		// That rejection belongs to the cleared era, so delivery with the new key proceeds at once.
+		// That rejection belongs to the era before the reset, so delivery with the new key proceeds at once.
 		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"good"`))
 		publisher.Flush()
 		assert.Eventually(t, func() bool { sent, _, _ := rec.counts(); return sent >= 1 }, 2*time.Second, 10*time.Millisecond,
 			"an old-key failure after the rotation must not open a window against the new key")
-		assert.False(t, publisher.cooldown.inCooldown())
+		assert.False(t, publisher.cooldown.InCooldown())
 	})
 }
 
-// A single flush can fan out to several failing metadata queues. They share one era, so exactly one
-// window must open; the ladder must not step once per queue (which would make the window >= 10 min).
+// A single flush can fan out to several failing metadata queues. They share one token, so exactly
+// one window must open; the ladder must not step once per queue (which would make the window at
+// least 10 minutes).
 func TestHTTPEventPublisherCooldownMultiQueueFlushOpensSingleWindow(t *testing.T) {
-	clock := newFakeClock()
 	rec := &testEventMetrics{}
 	h := &countingFlipHandler{status: http.StatusUnauthorized}
+	tags := []string{"a", "b", "c", "d", "e"}
 
 	httphelpers.WithServer(h, func(server *httptest.Server) {
 		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
 			OptionBaseURI(server.URL),
-			OptionEventMetrics{EventMetrics: rec},
-			optionCooldownNow{now: clock.Now})
+			OptionEventMetrics{EventMetrics: rec})
 		defer publisher.Close()
 
-		for _, tag := range []string{"a", "b", "c", "d", "e"} {
+		for _, tag := range tags {
 			publisher.Publish(EventPayloadMetadata{Tags: tag}, json.RawMessage(`"x"`))
 		}
 		publisher.Flush()
-		assert.Eventually(t, func() bool { _, failed, _ := rec.counts(); return failed >= 1 }, 2*time.Second, 10*time.Millisecond)
-		assert.Eventually(t, func() bool {
-			publisher.Publish(EventPayloadMetadata{Tags: "probe"}, json.RawMessage(`"x"`))
-			publisher.Flush()
-			_, _, discarded := rec.counts()
-			return discarded > 0
-		}, 2*time.Second, 10*time.Millisecond, "should be cooling down")
+		assert.Eventually(t, func() bool { _, failed, _ := rec.counts(); return failed >= len(tags) }, 2*time.Second, 10*time.Millisecond,
+			"every queue's delivery should fail")
 
-		// Just shy of 5 minutes, still cooling down: a flip to success must not deliver yet. If the
-		// ladder had double-stepped per queue, the window would be >= 10 minutes and this would also hold.
-		clock.Advance(4*time.Minute + 59*time.Second)
-		h.setStatus(http.StatusAccepted)
-		sentBefore, _, _ := rec.counts()
-		publisher.Publish(EventPayloadMetadata{Tags: "a"}, json.RawMessage(`"y"`))
-		publisher.Flush()
-		assert.Never(t, func() bool { sent, _, _ := rec.counts(); return sent > sentBefore }, 300*time.Millisecond, 30*time.Millisecond,
-			"must still be in the single 5-minute window")
-
-		// Just past the single 5-minute rung, delivery resumes.
-		clock.Advance(2 * time.Second)
-		publisher.Publish(EventPayloadMetadata{Tags: "a"}, json.RawMessage(`"z"`))
-		publisher.Flush()
-		assert.Eventually(t, func() bool { sent, _, _ := rec.counts(); return sent >= 1 }, 2*time.Second, 10*time.Millisecond,
-			"resumes just past the single 5-minute window, proving the ladder stepped once, not once per queue")
-	})
-}
-
-// The publisher steps the ladder through the tracker: 5 minutes, 10 minutes after a failed probe,
-// and back to 5 minutes once two consecutive deliveries succeed.
-func TestHTTPEventPublisherCooldownLadderSteps(t *testing.T) {
-	clock := newFakeClock()
-	h := &countingFlipHandler{status: http.StatusUnauthorized}
-
-	httphelpers.WithServer(h, func(server *httptest.Server) {
-		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
-			OptionBaseURI(server.URL),
-			optionCooldownNow{now: clock.Now})
-		defer publisher.Close()
-
-		deliver := func() {
-			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
-			publisher.Flush()
+		// Each outcome reaches the tracker just after its failed send is counted.
+		assert.Eventually(t, publisher.cooldown.InCooldown, 2*time.Second, 10*time.Millisecond)
+		windowRemaining := func() time.Duration {
+			_, remaining := publisher.cooldown.TakeDiscardWarning()
+			return remaining
 		}
-		expectWindow := func(attempts int, window time.Duration) {
-			assert.Eventually(t, func() bool {
-				a, _, r := cooldownState(publisher)
-				return a == attempts && r == window
-			}, 2*time.Second, 10*time.Millisecond, "expected a %s window after %d failed probes", window, attempts)
-		}
-		expectStreak := func(streak int) {
-			assert.Eventually(t, func() bool {
-				_, s, _ := cooldownState(publisher)
-				return s == streak
-			}, 2*time.Second, 10*time.Millisecond, "expected %d consecutive successes", streak)
-		}
-
-		deliver()
-		expectWindow(1, 5*time.Minute)
-
-		clock.Advance(5*time.Minute + time.Second)
-		deliver()
-		expectWindow(2, 10*time.Minute)
-
-		clock.Advance(10*time.Minute + time.Second)
-		h.setStatus(http.StatusAccepted)
-		deliver()
-		expectStreak(1)
-		deliver()
-		expectStreak(2)
-		attempts, _, _ := cooldownState(publisher)
-		assert.Equal(t, 0, attempts, "two consecutive successes reset the ladder")
-
-		h.setStatus(http.StatusUnauthorized)
-		deliver()
-		expectWindow(1, 5*time.Minute)
+		assert.Never(t, func() bool { return windowRemaining() > 5*time.Minute }, 200*time.Millisecond, 20*time.Millisecond,
+			"a single window opened, not one per queue")
+		assert.Greater(t, windowRemaining(), 4*time.Minute)
 	})
 }
 
 // A 413 drops only the oversized payload: one attempt, no retry, no window, and the next payload
 // is delivered.
 func TestHTTPEventPublisherPayloadTooLargeDoesNotCooldown(t *testing.T) {
-	clock := newFakeClock()
 	rec := &testEventMetrics{}
 	h := &countingFlipHandler{status: http.StatusRequestEntityTooLarge}
 
 	httphelpers.WithServer(h, func(server *httptest.Server) {
 		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
 			OptionBaseURI(server.URL),
-			OptionEventMetrics{EventMetrics: rec},
-			optionCooldownNow{now: clock.Now})
+			OptionEventMetrics{EventMetrics: rec})
 		defer publisher.Close()
 
 		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"e1"`))
@@ -422,8 +425,7 @@ func TestHTTPEventPublisherPayloadTooLargeDoesNotCooldown(t *testing.T) {
 		assert.Equal(t, http.StatusRequestEntityTooLarge, status)
 		assert.Never(t, func() bool { return h.count() > 1 }, 300*time.Millisecond, 30*time.Millisecond,
 			"a 413 must not be retried")
-		_, _, remaining := cooldownState(publisher)
-		assert.Equal(t, time.Duration(0), remaining, "a 413 must not open a cooldown window")
+		assert.False(t, publisher.cooldown.InCooldown(), "a 413 must not open a cooldown window")
 
 		h.setStatus(http.StatusAccepted)
 		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"e2"`))
@@ -435,59 +437,16 @@ func TestHTTPEventPublisherPayloadTooLargeDoesNotCooldown(t *testing.T) {
 	})
 }
 
-// After a window ends, a flush that fans out to several failing queues is one probe round: the
-// ladder steps once, to 10 minutes, not once per queue.
-func TestHTTPEventPublisherCooldownMultiQueueProbeStepsLadderOnce(t *testing.T) {
-	clock := newFakeClock()
-	rec := &testEventMetrics{}
-	h := &countingFlipHandler{status: http.StatusUnauthorized}
-	tags := []string{"a", "b", "c", "d", "e"}
-
-	httphelpers.WithServer(h, func(server *httptest.Server) {
-		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
-			OptionBaseURI(server.URL),
-			OptionEventMetrics{EventMetrics: rec},
-			optionCooldownNow{now: clock.Now})
-		defer publisher.Close()
-
-		flushAll := func() {
-			for _, tag := range tags {
-				publisher.Publish(EventPayloadMetadata{Tags: tag}, json.RawMessage(`"x"`))
-			}
-			publisher.Flush()
-		}
-
-		expectWindow := func(attempts int, window time.Duration, failedTotal int) {
-			assert.Eventually(t, func() bool {
-				_, failed, _ := rec.counts()
-				a, _, r := cooldownState(publisher)
-				return failed >= failedTotal && a == attempts && r == window
-			}, 2*time.Second, 10*time.Millisecond, "expected a %s window after %d failed probe rounds", window, attempts)
-			// The rest of the round's outcomes are stale, so the ladder must not step again.
-			assert.Never(t, func() bool { a, _, _ := cooldownState(publisher); return a != attempts }, 200*time.Millisecond, 20*time.Millisecond)
-		}
-
-		flushAll()
-		expectWindow(1, 5*time.Minute, len(tags))
-
-		clock.Advance(5*time.Minute + time.Second)
-		flushAll()
-		expectWindow(2, 10*time.Minute, 2*len(tags))
-	})
-}
-
 // A recoverable failure (e.g. HTTP 503) fails after retries but must NOT open a cooldown window:
 // delivery continues immediately once the endpoint recovers, with no discards.
 func TestHTTPEventPublisherRecoverableFailureDoesNotCooldown(t *testing.T) {
-	clock := newFakeClock()
 	rec := &testEventMetrics{}
 	h := &countingFlipHandler{status: http.StatusServiceUnavailable}
 
 	httphelpers.WithServer(h, func(server *httptest.Server) {
 		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
 			OptionBaseURI(server.URL),
-			OptionEventMetrics{EventMetrics: rec},
-			optionCooldownNow{now: clock.Now})
+			OptionEventMetrics{EventMetrics: rec})
 		defer publisher.Close()
 
 		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"e1"`))
@@ -495,7 +454,7 @@ func TestHTTPEventPublisherRecoverableFailureDoesNotCooldown(t *testing.T) {
 		assert.Eventually(t, func() bool { _, failed, _ := rec.counts(); return failed >= 1 }, 5*time.Second, 10*time.Millisecond,
 			"a recoverable failure is recorded as a failed send")
 
-		// No clock advance: if a 503 had opened a window, this would be discarded; it must deliver.
+		// If a 503 had opened a window, this would be discarded; it must deliver.
 		h.setStatus(http.StatusAccepted)
 		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"e2"`))
 		publisher.Flush()

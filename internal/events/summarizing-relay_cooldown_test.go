@@ -46,7 +46,7 @@ func (h *keyedEventsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusUnauthorized)
 }
 
-func newTestSummarizingRelay(t *testing.T, server *httptest.Server, key config.SDKKey) *eventSummarizingRelay {
+func newTestSummarizingRelay(t *testing.T, server *httptest.Server, key config.SDKKey, metrics EventMetrics) *eventSummarizingRelay {
 	httpConfig, err := httpconfig.NewHTTPConfig(config.ProxyConfig{}, config.HTTPConfig{}, nil, "", slog.Default())
 	require.NoError(t, err)
 	eventsConfig := config.EventsConfig{
@@ -55,7 +55,7 @@ func newTestSummarizingRelay(t *testing.T, server *httptest.Server, key config.S
 	}
 	eventsConfig.EventsURI, _ = configtypes.NewOptURLAbsoluteFromString(server.URL)
 	wrapper, _ := makeDataDestinationWrapper()
-	return newEventSummarizingRelay(eventsConfig, httpConfig, key, wrapper, slog.Default(), "/bulk", 0, nil)
+	return newEventSummarizingRelay(eventsConfig, httpConfig, key, wrapper, slog.Default(), "/bulk", 0, metrics)
 }
 
 func enqueueAndFlush(er *eventSummarizingRelay) {
@@ -77,14 +77,14 @@ func awaitSummarizingCooldown(t *testing.T, er *eventSummarizingRelay, requests 
 	}, 2*time.Second, 10*time.Millisecond, "the old credential's 401 should open a cooldown window")
 }
 
-// Replacing the credential must clear the summarizing path's cooldown, as it does the verbatim
+// Replacing the credential must reset the summarizing path's cooldown, as it does the verbatim
 // path's: delivery resumes at once with the new credential instead of waiting out the window.
-func TestSummarizingRelayCredentialRotationClearsCooldown(t *testing.T) {
+func TestSummarizingRelayCredentialRotationResetsCooldown(t *testing.T) {
 	const oldKey, newKey = config.SDKKey("old-key"), config.SDKKey("new-key")
 	h := &keyedEventsHandler{oldKey: string(oldKey), requests: make(chan string, 100)}
 
 	httphelpers.WithServer(h, func(server *httptest.Server) {
-		er := newTestSummarizingRelay(t, server, oldKey)
+		er := newTestSummarizingRelay(t, server, oldKey, nil)
 		defer er.close()
 
 		enqueueAndFlush(er)
@@ -105,17 +105,22 @@ func TestSummarizingRelayStaleOldCredentialFailureDoesNotCoolDownNewCredential(t
 	h := &keyedEventsHandler{oldKey: string(oldKey), requests: make(chan string, 100), holdOld: true, release: make(chan struct{})}
 
 	httphelpers.WithServer(h, func(server *httptest.Server) {
-		er := newTestSummarizingRelay(t, server, oldKey)
+		metrics := &testEventMetrics{}
+		er := newTestSummarizingRelay(t, server, oldKey, metrics)
 		defer er.close()
 
 		enqueueAndFlush(er)
 		assert.Equal(t, string(oldKey), helpers.RequireValue(t, h.requests, time.Second))
 
 		// The old credential's delivery is held in flight while the credential is replaced, then
-		// rejected.
+		// rejected. The flush worker that sent it records the failed send just before it hands the
+		// result to its processor, so waiting for that keeps the next flush from racing the rejection.
 		er.replaceCredential(newKey)
 		close(h.release)
-		time.Sleep(100 * time.Millisecond) // let the rejection reach the event processor that sent it
+		require.Eventually(t, func() bool {
+			_, failed, _ := metrics.counts()
+			return failed > 0
+		}, time.Second, 5*time.Millisecond, "the old credential's 401 should reach the processor that sent it")
 
 		enqueueAndFlush(er)
 		assert.Equal(t, string(newKey), helpers.RequireValue(t, h.requests, time.Second),

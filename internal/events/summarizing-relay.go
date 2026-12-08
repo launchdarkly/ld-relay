@@ -48,15 +48,10 @@ type eventSummarizingRelay struct {
 }
 
 type eventSummarizingRelayQueue struct {
-	metadata       EventPayloadMetadata
-	eventProcessor ldevents.EventProcessor
-	eventSender    *delegatingEventSender
-	active         bool
-}
-
-type delegatingEventSender struct {
-	wrapped ldevents.EventSender
-	lock    sync.Mutex
+	metadata        EventPayloadMetadata
+	eventProcessor  ldevents.EventProcessor
+	cooldownTracker *ldevents.DeliveryCooldownTracker
+	active          bool
 }
 
 func newEventSummarizingRelay(
@@ -107,15 +102,15 @@ func (er *eventSummarizingRelay) enqueue(metadata EventPayloadMetadata, rawEvent
 	}
 	queue := er.queues[metadata]
 	if queue == nil {
-		sender := &delegatingEventSender{
-			wrapped: makeEventSender(er.httpClient, er.baseURI, er.remotePath, er.baseHeaders, er.authKey, metadata, er.logger),
-		}
+		cooldownTracker := ldevents.NewDeliveryCooldownTracker()
 		eventsConfig := er.eventsConfig
-		eventsConfig.EventSender = sender
+		eventsConfig.EventSender = makeEventSender(er.httpClient, er.baseURI, er.remotePath, er.baseHeaders,
+			er.currentCredential, metadata, er.logger)
+		eventsConfig.DeliveryCooldownTracker = cooldownTracker
 		queue = &eventSummarizingRelayQueue{
-			metadata:       metadata,
-			eventSender:    sender,
-			eventProcessor: ldevents.NewDefaultEventProcessor(eventsConfig),
+			metadata:        metadata,
+			eventProcessor:  ldevents.NewDefaultEventProcessor(eventsConfig),
+			cooldownTracker: cooldownTracker,
 		}
 		er.queues[metadata] = queue
 	}
@@ -146,26 +141,20 @@ func (er *eventSummarizingRelay) flush() { //nolint:unused // used only in tests
 
 func (er *eventSummarizingRelay) replaceCredential(newCredential credential.SDKCredential) {
 	er.lock.Lock()
-	if er.queues == nil || reflect.TypeOf(newCredential) != reflect.TypeOf(er.authKey) {
-		er.lock.Unlock()
+	defer er.lock.Unlock()
+	if reflect.TypeOf(newCredential) != reflect.TypeOf(er.authKey) {
 		return
 	}
 	er.authKey = newCredential
-	retired := er.queues
-	er.queues = make(map[EventPayloadMetadata]*eventSummarizingRelayQueue)
-	for metadata, queue := range retired {
-		// See comment on makeEventSender() about why we create a new one in this situation.
-		sender := makeEventSender(er.httpClient, er.baseURI, er.remotePath, er.baseHeaders, newCredential, metadata, er.logger)
-		queue.eventSender.setWrapped(sender)
+	for _, queue := range er.queues {
+		queue.cooldownTracker.Reset()
 	}
-	er.lock.Unlock()
+}
 
-	// Close flushes and waits for deliveries in progress, so it runs off the caller's goroutine.
-	go func() {
-		for _, queue := range retired {
-			_ = queue.eventProcessor.Close()
-		}
-	}()
+func (er *eventSummarizingRelay) currentCredential() credential.SDKCredential {
+	er.lock.Lock()
+	defer er.lock.Unlock()
+	return er.authKey
 }
 
 func (er *eventSummarizingRelay) dispatchEvent(
@@ -268,51 +257,42 @@ func (er *eventSummarizingRelay) close() {
 	})
 }
 
-func (d *delegatingEventSender) SendEventData(kind ldevents.EventDataKind, data []byte, count int) ldevents.EventSenderResult {
-	d.lock.Lock()
-	sender := d.wrapped
-	d.lock.Unlock()
-	return sender.SendEventData(kind, data, count)
-}
-
-func (d *delegatingEventSender) setWrapped(newWrappedSender ldevents.EventSender) {
-	d.lock.Lock()
-	d.wrapped = newWrappedSender
-	d.lock.Unlock()
-}
-
 // makeEventSender creates a new instance of the EventSender component that is provided by go-sdk-events,
 // configuring it to have the appropriate HTTP request headers.
 //
-// This component provides the standard behavior for error handling and retries on event posts. It does
-// not create its own goroutine or HTTP client or do any computations other than the minimum needed to
-// send each request, so there's not much overhead to creating and disposing of instances. And since the
-// current implementation doesn't allow the configured headers to be changed on a per-request basis, it's
-// simplest for us to just create a new instance if the relevant configuration may have changed.
+// This component provides the standard behavior for error handling and retries on event posts. The
+// Authorization header comes from authKey on each request, so the sender follows a credential rotation
+// without being replaced.
 func makeEventSender(
 	httpClient *http.Client,
 	eventsURI string,
 	remotePath string,
 	baseHeaders http.Header,
-	authKey credential.SDKCredential,
+	authKey func() credential.SDKCredential,
 	metadata EventPayloadMetadata,
 	logger *slog.Logger,
 ) ldevents.EventSender {
-	headers := make(http.Header)
+	fixedHeaders := make(http.Header)
 	for k, v := range baseHeaders {
-		headers[k] = v
+		fixedHeaders[k] = v
 	}
 	if metadata.Tags != "" {
-		headers.Set(TagsHeader, metadata.Tags)
-	}
-	if authKey.GetAuthorizationHeaderValue() != "" {
-		headers.Set("Authorization", authKey.GetAuthorizationHeaderValue())
+		fixedHeaders.Set(TagsHeader, metadata.Tags)
 	}
 	return &eventSenderWithOverridePath{
 		config: ldevents.EventSenderConfiguration{
-			Client:            httpClient,
-			BaseURI:           eventsURI,
-			BaseHeaders:       func() http.Header { return headers },
+			Client:  httpClient,
+			BaseURI: eventsURI,
+			BaseHeaders: func() http.Header {
+				headers := make(http.Header, len(fixedHeaders)+1)
+				for k, v := range fixedHeaders {
+					headers[k] = v
+				}
+				if value := authKey().GetAuthorizationHeaderValue(); value != "" {
+					headers.Set("Authorization", value)
+				}
+				return headers
+			},
 			Loggers:           logging.NewLDLogBridge(logger),
 			EnableCompression: true,
 		},

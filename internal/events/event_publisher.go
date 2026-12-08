@@ -95,10 +95,8 @@ type HTTPEventPublisher struct {
 
 	// cooldown governs whether a flush actually delivers or is discarded as a no-op. On an
 	// unexpected delivery failure (such as an invalid SDK key) it opens a bounded, self-recovering
-	// backoff window instead of disabling delivery permanently. nowFn is its clock, overridable in
-	// tests.
-	cooldown *syncCooldown
-	nowFn    func() time.Time
+	// backoff window instead of disabling delivery permanently.
+	cooldown deliveryCooldown
 
 	queues          map[EventPayloadMetadata]*publisherQueue
 	capacity        int
@@ -106,6 +104,18 @@ type HTTPEventPublisher struct {
 	overflowed      bool
 	eventMetrics    EventMetrics
 	lock            sync.RWMutex
+}
+
+// deliveryCooldown is the part of ldevents.DeliveryCooldownTracker that the publisher uses, so that
+// tests can observe which outcomes the publisher records.
+type deliveryCooldown interface {
+	InCooldown() bool
+	BeginDelivery() ldevents.WindowToken
+	RecordSuccess(token ldevents.WindowToken) (resumed bool)
+	RecordFailure(token ldevents.WindowToken)
+	RecordUnexpectedFailure(token ldevents.WindowToken) (time.Duration, bool)
+	TakeDiscardWarning() (first bool, remaining time.Duration)
+	Reset()
 }
 
 type eventBatch struct {
@@ -201,7 +211,6 @@ func NewHTTPEventPublisher(authKey credential.SDKCredential, httpConfig httpconf
 		closer:      closer,
 		capacity:    defaultCapacity,
 		inputQueue:  inputQueue,
-		nowFn:       time.Now,
 		logger:      logger,
 	}
 
@@ -222,7 +231,9 @@ func NewHTTPEventPublisher(authKey credential.SDKCredential, httpConfig httpconf
 	if p.eventMetrics == nil {
 		p.eventMetrics = NoOpEventMetrics{}
 	}
-	p.cooldown = newSyncCooldown(p.nowFn)
+	if p.cooldown == nil {
+		p.cooldown = ldevents.NewDeliveryCooldownTracker()
+	}
 	p.queues = make(map[EventPayloadMetadata]*publisherQueue)
 	p.wg.Add(1)
 
@@ -307,7 +318,7 @@ func (p *HTTPEventPublisher) ReplaceCredential(newCredential credential.SDKCrede
 	p.lock.Lock()
 	if reflect.TypeOf(newCredential) == reflect.TypeOf(p.authKey) {
 		p.authKey = newCredential
-		p.cooldown.clear()
+		p.cooldown.Reset()
 	}
 	p.lock.Unlock()
 }
@@ -342,12 +353,12 @@ func (p *HTTPEventPublisher) flush() {
 	}
 
 	// We access p.authKey under lock because it can change. The window token is issued under the
-	// same lock: ReplaceCredential swaps the key and clears the cooldown under the write lock, so a
+	// same lock: ReplaceCredential swaps the key and resets the cooldown under the write lock, so a
 	// delivery made with a key that has since been replaced always carries a stale window token,
 	// and its failure cannot open a window against the new key.
 	p.lock.RLock()
 	authKey := p.authKey
-	windowToken := p.cooldown.beginDelivery()
+	windowToken := p.cooldown.BeginDelivery()
 	p.lock.RUnlock()
 
 	for metadata, queue := range queues {
@@ -355,7 +366,7 @@ func (p *HTTPEventPublisher) flush() {
 		if count == 0 {
 			continue
 		}
-		inCooldown := p.cooldown.inCooldown()
+		inCooldown := p.cooldown.InCooldown()
 		var payload []byte
 		var err error
 		if !inCooldown {
@@ -369,7 +380,7 @@ func (p *HTTPEventPublisher) flush() {
 			// A cooldown window is open: discard this batch with no delivery attempt, and record it on
 			// the dedicated discard counter rather than as a failed send.
 			p.eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{DiscardedInCooldown: true})
-			first, remaining := p.cooldown.takeDiscardWarning()
+			first, remaining := p.cooldown.TakeDiscardWarning()
 			remaining = remaining.Round(time.Second)
 			if first {
 				p.logger.Warn("discarding events while event delivery is cooling down after an unexpected failure", "count", count, "remaining", remaining)
@@ -420,17 +431,17 @@ func (p *HTTPEventPublisher) flush() {
 			case result.Success:
 				eventMetrics.RecordEventsSent(count)
 				eventMetrics.RecordEventsBytesSent(len(payload))
-				if p.cooldown.recordSuccess(windowToken) {
+				if p.cooldown.RecordSuccess(windowToken) {
 					p.logger.Info("event delivery resumed after cooldown")
 				}
 			case result.IsUnexpectedFailure():
 				eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{StatusCode: result.StatusCode})
-				if window, opened := p.cooldown.recordUnexpectedFailure(windowToken); opened {
+				if window, opened := p.cooldown.RecordUnexpectedFailure(windowToken); opened {
 					p.logger.Warn("pausing event delivery after an unexpected failure (for example an invalid SDK key); it will resume automatically", "cooldown", window.Round(time.Second))
 				}
 			default:
 				eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{StatusCode: result.StatusCode})
-				p.cooldown.recordFailure(windowToken)
+				p.cooldown.RecordFailure(windowToken)
 			}
 			p.wg.Done()
 		}()
