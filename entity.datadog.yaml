@@ -1,0 +1,16 @@
+apiVersion: v3
+kind: service
+metadata:
+  name: launchdarkly-relay
+  displayName: LaunchDarkly Relay
+  description: ActBlue's deployment of the LaunchDarkly Relay Proxy (daemon and proxy modes, backed by MemoryDB). Serves feature flag streams and /flags requests to Indigo, Sapphire, Bluebonnet and donor-hq.
+  owner: developer-experience
+spec:
+  lifecycle: production
+  tier: tier-3
+  type: web
+datadog:
+  codeLocations:
+    - repositoryURL: https://github.com/actblue/ld-relay
+      paths:
+        - "**"
