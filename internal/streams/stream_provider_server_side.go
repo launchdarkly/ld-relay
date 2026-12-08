@@ -1,6 +1,7 @@
 package streams
 
 import (
+	"context"
 	"net/http"
 	"sync"
 
@@ -38,7 +39,7 @@ func (s *serverSideStreamProvider) Handler(credential sdkauth.ScopedCredential) 
 	if _, ok := credential.SDKCredential.(config.SDKKey); !ok {
 		return nil
 	}
-	return s.server.Handler(credential.String())
+	return handlerWithEndStream(s.server.Handler(credential.String()))
 }
 
 func (s *serverSideStreamProvider) Register(
@@ -86,7 +87,21 @@ func (e *serverSideEnvStreamProvider) Close() {
 }
 
 func (r *serverSideEnvStreamRepository) Replay(channel, id string) chan eventsource.Event {
-	out := make(chan eventsource.Event)
+	return r.replay(context.Background())
+}
+
+// ReplayWithContext implements eventsource.RepositoryWithContext. If the replay data cannot be read,
+// it ends the stream. Otherwise the stream would stay open with no initial data, and the SDK would
+// stay uninitialized until the next flag change.
+func (r *serverSideEnvStreamRepository) ReplayWithContext(ctx context.Context, channel, id string) <-chan eventsource.Event {
+	return r.replay(ctx)
+}
+
+func (r *serverSideEnvStreamRepository) replay(ctx context.Context) chan eventsource.Event {
+	// Buffered so the goroutine below can always finish its send. The eventsource handler abandons
+	// this channel without draining it when the client disconnects or MaxConnTime fires, which would
+	// otherwise park the goroutine forever and pin the whole environment's replay payload.
+	out := make(chan eventsource.Event, 1)
 	if !r.store.IsInitialized() {
 		// If the data store has never been populated, we won't send an initial event. This is desirable
 		// behavior because, if Relay is still waiting on flag data from LD, we want SDK clients to stay
@@ -99,9 +114,12 @@ func (r *serverSideEnvStreamRepository) Replay(channel, id string) chan eventsou
 		defer close(out)
 		event, err := r.getReplayEvent()
 		if err != nil {
+			endStream(ctx)
 			return
 		}
-		out <- event
+		if event != nil {
+			out <- event
+		}
 	}()
 	return out
 }
@@ -109,6 +127,9 @@ func (r *serverSideEnvStreamRepository) Replay(channel, id string) chan eventsou
 // getReplayEvent will return a ServerSidePutEvent with all the data needed for a Replay.
 func (r *serverSideEnvStreamRepository) getReplayEvent() (eventsource.Event, error) {
 	data, err, _ := r.flightGroup.Do("getReplayEvent", func() (interface{}, error) {
+		if !r.store.IsInitialized() {
+			return nil, nil
+		}
 		flags, err := r.store.GetAll(ldstoreimpl.Features())
 
 		if err != nil {
@@ -134,7 +155,16 @@ func (r *serverSideEnvStreamRepository) getReplayEvent() (eventsource.Event, err
 		return nil, err
 	}
 
-	// panic if it's not an eventsource.Event - as this should be impossible
-	event := data.(eventsource.Event)
+	if data == nil {
+		// The store was not initialized when the query ran; see Replay. The caller sends no event.
+		return nil, nil
+	}
+	event, ok := data.(eventsource.Event)
+	if !ok {
+		// Should be impossible: the closure above returns either nil or a put event.
+		r.loggers.Errorf("Internal error: replay computation returned %T, not an eventsource.Event;"+
+			" sending no initial event", data)
+		return nil, nil
+	}
 	return event, nil
 }

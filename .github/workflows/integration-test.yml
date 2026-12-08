@@ -54,7 +54,7 @@ jobs:
             echo "clientsdk=https://clientsdk.launchdarkly.com" >> $GITHUB_OUTPUT
           fi
       - name: Setup Go ${{ inputs.go-version }}
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ inputs.go-version }}
 
@@ -86,7 +86,7 @@ jobs:
 
       - name: Upload test results
         if: steps.process-integration-test.outcome == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Integration-test-results-relay-${{ inputs.branch }}-${{ inputs.environment }}-${{ inputs.go-version }}
           path: junit_report_integrationtests.xml

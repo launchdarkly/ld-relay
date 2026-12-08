@@ -2,6 +2,77 @@
 
 All notable changes to the LaunchDarkly Relay will be documented in this file. This project adheres to [Semantic Versioning](http://semver.org).
 
+## [8.23.4](https://github.com/launchdarkly/ld-relay/compare/v8.23.3...v8.23.4) (2026-10-30)
+
+
+### Bug Fixes
+
+* Prevent a leaked streaming connection after back-to-back malformed events ([#948](https://github.com/launchdarkly/ld-relay/issues/948)) ([fb4cce3](https://github.com/launchdarkly/ld-relay/commit/fb4cce3e43a630e5393bca1ed7c026cd3147a54f))
+* Update go-server-sdk to v7.21.2 ([#952](https://github.com/launchdarkly/ld-relay/issues/952)) ([a81347c](https://github.com/launchdarkly/ld-relay/commit/a81347c6deb2c68e1d07ad3db32d85510b2ecd1b))
+* Update golang.org/x/net to v0.62.0 to address CVE-2026-78661 and CVE-2026-97045 ([#945](https://github.com/launchdarkly/ld-relay/issues/945)) ([005f174](https://github.com/launchdarkly/ld-relay/commit/005f17498669f17a03b86d2e00158fd72752231d))
+
+## [8.23.3](https://github.com/launchdarkly/ld-relay/compare/v8.23.2...v8.23.3) (2026-10-23)
+
+
+### Bug Fixes
+
+* **deps:** update Dockerfiles from 3.24.2 to alpine:3.24.3 ([#937](https://github.com/launchdarkly/ld-relay/issues/937)) ([08400c8](https://github.com/launchdarkly/ld-relay/commit/08400c88c05025479465b5e2ebb2ff8bea88969e))
+* Update golang.org/x/net to v0.61.0 ([#931](https://github.com/launchdarkly/ld-relay/issues/931)) ([c2cc27c](https://github.com/launchdarkly/ld-relay/commit/c2cc27ce5193189eeb744515c818c686fd6c417d))
+
+## [8.23.2](https://github.com/launchdarkly/ld-relay/compare/v8.23.1...v8.23.2) (2026-10-20)
+
+
+### Bug Fixes
+
+* **deps:** bump supported Go versions to 1.27.3 and 1.26.10 ([#928](https://github.com/launchdarkly/ld-relay/issues/928)) ([fc34c72](https://github.com/launchdarkly/ld-relay/commit/fc34c72f3d614733d1671e02467282ae7c59939f))
+
+## [8.23.1](https://github.com/launchdarkly/ld-relay/compare/v8.23.0...v8.23.1) (2026-10-07)
+
+
+### Bug Fixes
+
+* Update go-server-sdk to v7.19.0 ([#918](https://github.com/launchdarkly/ld-relay/issues/918)) ([30612bd](https://github.com/launchdarkly/ld-relay/commit/30612bd5117763f209781dc8ac1cf4167d9f5420))
+
+## [8.23.0](https://github.com/launchdarkly/ld-relay/compare/v8.22.0...v8.23.0) (2026-10-06)
+
+
+### Features
+
+* Add connect and read timeout options for Redis ([#908](https://github.com/launchdarkly/ld-relay/issues/908)) ([27f6233](https://github.com/launchdarkly/ld-relay/commit/27f62333884cc59ccac37923578aafe34b2f2470))
+* Adopt go-server-sdk-redis-redigo v4 with an opt-in atomic upsert mode ([#904](https://github.com/launchdarkly/ld-relay/issues/904)) ([78563aa](https://github.com/launchdarkly/ld-relay/commit/78563aa6f9603f5d20279e59a42d276cc6a81d86))
+
+
+### Bug Fixes
+
+* **deps:** update Dockerfiles from 3.24.1 to alpine:3.24.2 ([#877](https://github.com/launchdarkly/ld-relay/issues/877)) ([5b2c64e](https://github.com/launchdarkly/ld-relay/commit/5b2c64e380727451da7273e09b01d116fe14e792))
+* End a stream when its initial data cannot be read ([#909](https://github.com/launchdarkly/ld-relay/issues/909)) ([52bd378](https://github.com/launchdarkly/ld-relay/commit/52bd37828df89a7fd27d82a94e862df7272d5962))
+* Keep a numeric host:port address out of the unparseable branch ([#886](https://github.com/launchdarkly/ld-relay/issues/886)) ([bbdfd9c](https://github.com/launchdarkly/ld-relay/commit/bbdfd9c72883e36776fb73fe63272df96341e266))
+* Update go-server-sdk-redis-redigo to v4.0.1 ([#910](https://github.com/launchdarkly/ld-relay/issues/910)) ([c6f6fd3](https://github.com/launchdarkly/ld-relay/commit/c6f6fd31249b8cf9300ff58c3e03058fef7790e2))
+
+## [8.22.0](https://github.com/launchdarkly/ld-relay/compare/v8.21.0...v8.22.0) (2026-09-16)
+
+
+### Features
+
+* Adopt go-server-sdk v7.17.0 so an upstream 401 retries ([#856](https://github.com/launchdarkly/ld-relay/issues/856)) ([e152af7](https://github.com/launchdarkly/ld-relay/commit/e152af72235f138054843803c3a7801cc8930073))
+* Back off big segment synchronization on a rejected SDK key ([#857](https://github.com/launchdarkly/ld-relay/issues/857)) ([6ede85b](https://github.com/launchdarkly/ld-relay/commit/6ede85b0097a142015870b686d97de47671b7e55))
+* Classify transport failures as normal, including certificate failures ([#873](https://github.com/launchdarkly/ld-relay/issues/873)) ([c3b6850](https://github.com/launchdarkly/ld-relay/commit/c3b6850493fc865c5a8a890b6cf61c4058e84d88))
+* Keep retrying a rejected auto-configuration key ([#866](https://github.com/launchdarkly/ld-relay/issues/866)) ([4bf3bb9](https://github.com/launchdarkly/ld-relay/commit/4bf3bb980bbed60465c7d8916d9bf8fc06031a00))
+* Report the auto-configuration stream's health in the status resource ([#870](https://github.com/launchdarkly/ld-relay/issues/870)) ([5c1e3ee](https://github.com/launchdarkly/ld-relay/commit/5c1e3ee872e443419c9bad312311612e5ac7c2a4))
+
+
+### Bug Fixes
+
+* **autoconfig:** refresh stored environment defaults on update (SEC-9484) ([#842](https://github.com/launchdarkly/ld-relay/issues/842)) ([e04e3e2](https://github.com/launchdarkly/ld-relay/commit/e04e3e22a8719c73cc9c1ad913e1f2c1904423f7))
+* **deps:** bump golang.org/x/crypto to v0.55.0 for CVE-2026-56854 ([#848](https://github.com/launchdarkly/ld-relay/issues/848)) ([360d624](https://github.com/launchdarkly/ld-relay/commit/360d624f83a6fb5a4648f89aa456bd7512312f69))
+* **deps:** bump golang.org/x/crypto to v0.56.0 for CVE-2026-78662 and CVE-2026-56855 ([#854](https://github.com/launchdarkly/ld-relay/issues/854)) ([6d5d346](https://github.com/launchdarkly/ld-relay/commit/6d5d3461fc94c6211c6bd1f5c894cecd6d4ac10f))
+* **deps:** bump supported Go versions to 1.27.0 and 1.26.7 ([#837](https://github.com/launchdarkly/ld-relay/issues/837)) ([9b4fb46](https://github.com/launchdarkly/ld-relay/commit/9b4fb46934ee7fcfae586d715987b31272d79e82))
+* **deps:** bump supported Go versions to 1.27.1 and 1.26.8 ([#852](https://github.com/launchdarkly/ld-relay/issues/852)) ([4b06ed6](https://github.com/launchdarkly/ld-relay/commit/4b06ed678d8ea8a4db100c4bac6aaae059e0de24))
+* emit Vary: Origin on CORS responses (SEC-9501) ([#844](https://github.com/launchdarkly/ld-relay/issues/844)) ([78a8f05](https://github.com/launchdarkly/ld-relay/commit/78a8f0524d8e7b100d8ccd8b5f075131a54c2a1d))
+* Report an incomplete DynamoDB auto-config cache write ([#874](https://github.com/launchdarkly/ld-relay/issues/874)) ([0964dc0](https://github.com/launchdarkly/ld-relay/commit/0964dc07b091a1ccded8f61cbcaaa4954d2cacc0))
+* **security:** redact all credential-bearing URL components in status dbServer ([#846](https://github.com/launchdarkly/ld-relay/issues/846)) ([20effc5](https://github.com/launchdarkly/ld-relay/commit/20effc5bfe73faa6bc4ef6792292d7b680e5f06a))
+* **streams:** treat a nil replay result as no event instead of panicking ([#845](https://github.com/launchdarkly/ld-relay/issues/845)) ([7d7eace](https://github.com/launchdarkly/ld-relay/commit/7d7eace3e75ecca213d4da74ff1e8266d52fc449))
+
 ## [8.21.0](https://github.com/launchdarkly/ld-relay/compare/v8.20.0...v8.21.0) (2026-08-20)
 
 

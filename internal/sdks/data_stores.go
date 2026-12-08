@@ -11,7 +11,7 @@ import (
 	"github.com/launchdarkly/go-sdk-common/v3/ldlog"
 	ldconsul "github.com/launchdarkly/go-server-sdk-consul/v3"
 	lddynamodb "github.com/launchdarkly/go-server-sdk-dynamodb/v4"
-	ldredis "github.com/launchdarkly/go-server-sdk-redis-redigo/v3"
+	ldredis "github.com/launchdarkly/go-server-sdk-redis-redigo/v4"
 	"github.com/launchdarkly/go-server-sdk/v7/ldcomponents"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
 
@@ -33,8 +33,9 @@ type DataStoreEnvironmentInfo struct {
 	// DBType is the type of database Relay is using, or "" for the default in-memory storage.
 	DBType string
 
-	// DBServer is the URL or host address of the database server, if applicable. Passwords, if any,
-	// must be redacted in this string.
+	// DBServer is the URL or host address of the database server, if applicable. Credentials, if any,
+	// must be redacted in this string with util.RedactURL, since it is exposed by the unauthenticated
+	// status resource.
 	DBServer string
 
 	// DBPrefix is the key prefix used for this environment to distinguish it from data that might be in
@@ -57,7 +58,16 @@ func ConfigureDataStore(
 	if allConfig.Redis.URL.IsDefined() {
 		// Our config validation already takes care of normalizing the Redis parameters so that if a
 		// host & port were specified, they are transformed into a URL.
-		redisBuilder, redisURL := makeRedisDataStoreBuilder(ldredis.DataStore, allConfig, envConfig)
+		redisURL, prefix, dialOptions := getRedisBuilderOptions(allConfig, envConfig)
+		upsertMode := ldredis.UpsertModeWatch
+		if allConfig.Redis.AtomicUpsert {
+			upsertMode = ldredis.UpsertModeAtomicScript
+		}
+		redisBuilder := ldredis.DataStore().
+			URL(redisURL).
+			Prefix(prefix).
+			DialOptions(dialOptions...).
+			UpsertMode(upsertMode)
 		redactedURL := util.RedactURL(redisURL)
 
 		loggers.Infof("Using Redis data store: %s with prefix: %s", redactedURL, envConfig.Prefix)
@@ -77,7 +87,8 @@ func ConfigureDataStore(
 
 	if allConfig.Consul.Host != "" {
 		dbConfig := allConfig.Consul
-		loggers.Infof("Using Consul data store: %s with prefix: %s", dbConfig.Host, envConfig.Prefix)
+		redactedHost := util.RedactURL(dbConfig.Host)
+		loggers.Infof("Using Consul data store: %s with prefix: %s", redactedHost, envConfig.Prefix)
 
 		builder := ldconsul.DataStore().
 			Prefix(envConfig.Prefix)
@@ -90,7 +101,7 @@ func ConfigureDataStore(
 
 		storeInfo := DataStoreEnvironmentInfo{
 			DBType:   "consul",
-			DBServer: dbConfig.Host,
+			DBServer: redactedHost,
 			DBPrefix: envConfig.Prefix,
 		}
 		if storeInfo.DBPrefix == "" {
@@ -111,7 +122,7 @@ func ConfigureDataStore(
 
 		storeInfo := DataStoreEnvironmentInfo{
 			DBType:   "dynamodb",
-			DBServer: allConfig.DynamoDB.URL.String(),
+			DBServer: util.RedactURL(allConfig.DynamoDB.URL.String()),
 			DBPrefix: envConfig.Prefix,
 			DBTable:  tableName,
 		}
@@ -147,26 +158,35 @@ func GetRedisBasicProperties(
 	return
 }
 
-func makeRedisDataStoreBuilder[T any](
-	constructor func() *ldredis.StoreBuilder[T],
+// getRedisBuilderOptions returns the parameters that the Redis data store and the Redis big segment
+// store both use.
+func getRedisBuilderOptions(
 	allConfig config.Config,
 	envConfig config.EnvConfig,
-) (builder *ldredis.StoreBuilder[T], url string) {
-	redisURL, prefix := GetRedisBasicProperties(allConfig.Redis, envConfig)
+) (redisURL, prefix string, dialOptions []redigo.DialOption) {
+	redisURL, prefix = GetRedisBasicProperties(allConfig.Redis, envConfig)
 
+	dialOptions = redisDialOptions(allConfig.Redis)
+	return
+}
+
+func redisDialOptions(redisConfig config.RedisConfig) []redigo.DialOption {
 	var dialOptions []redigo.DialOption
-	if allConfig.Redis.Password != "" {
-		dialOptions = append(dialOptions, redigo.DialPassword(allConfig.Redis.Password))
+	if redisConfig.Password != "" {
+		dialOptions = append(dialOptions, redigo.DialPassword(redisConfig.Password))
 	}
-	if allConfig.Redis.Username != "" {
-		dialOptions = append(dialOptions, redigo.DialUsername(allConfig.Redis.Username))
+	if redisConfig.Username != "" {
+		dialOptions = append(dialOptions, redigo.DialUsername(redisConfig.Username))
 	}
-
-	b := constructor().
-		URL(redisURL).
-		Prefix(prefix).
-		DialOptions(dialOptions...)
-	return b, redisURL
+	// If a timeout is not set, redigo uses its own default. The default connect timeout is 30 seconds.
+	// The default read timeout is none, so a read can wait forever.
+	if redisConfig.ConnectTimeout.IsDefined() {
+		dialOptions = append(dialOptions, redigo.DialConnectTimeout(redisConfig.ConnectTimeout.GetOrElse(0)))
+	}
+	if redisConfig.ReadTimeout.IsDefined() {
+		dialOptions = append(dialOptions, redigo.DialReadTimeout(redisConfig.ReadTimeout.GetOrElse(0)))
+	}
+	return dialOptions
 }
 
 // GetDynamoDBBasicProperties transforms the configuration properties to the standard parameters

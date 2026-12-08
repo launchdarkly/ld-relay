@@ -1,6 +1,7 @@
 package streams
 
 import (
+	"context"
 	"net/http"
 	"sync"
 
@@ -38,7 +39,7 @@ func (s *serverSideFlagsOnlyStreamProvider) Handler(params sdkauth.ScopedCredent
 	if _, ok := params.SDKCredential.(config.SDKKey); !ok {
 		return nil
 	}
-	return s.server.Handler(params.String())
+	return handlerWithEndStream(s.server.Handler(params.String()))
 }
 
 func (s *serverSideFlagsOnlyStreamProvider) Register(
@@ -89,7 +90,20 @@ func (e *serverSideFlagsOnlyEnvStreamProvider) Close() {
 }
 
 func (r *serverSideFlagsOnlyEnvStreamRepository) Replay(channel, id string) chan eventsource.Event {
-	out := make(chan eventsource.Event)
+	return r.replay(context.Background())
+}
+
+// ReplayWithContext implements eventsource.RepositoryWithContext. See
+// serverSideEnvStreamRepository.ReplayWithContext.
+func (r *serverSideFlagsOnlyEnvStreamRepository) ReplayWithContext(ctx context.Context, channel, id string) <-chan eventsource.Event {
+	return r.replay(ctx)
+}
+
+func (r *serverSideFlagsOnlyEnvStreamRepository) replay(ctx context.Context) chan eventsource.Event {
+	// Buffered so the goroutine below can always finish its send. The eventsource handler abandons
+	// this channel without draining it when the client disconnects or MaxConnTime fires, which would
+	// otherwise park the goroutine forever and pin the whole environment's replay payload.
+	out := make(chan eventsource.Event, 1)
 	if !r.store.IsInitialized() { // See serverSideEnvStreamRepository.Replay
 		close(out)
 		return out
@@ -97,7 +111,11 @@ func (r *serverSideFlagsOnlyEnvStreamRepository) Replay(channel, id string) chan
 	go func() {
 		defer close(out)
 		event, err := r.getReplayEvent()
-		if err == nil && event != nil {
+		if err != nil {
+			endStream(ctx) // See serverSideEnvStreamRepository.ReplayWithContext
+			return
+		}
+		if event != nil {
 			out <- event
 		}
 	}()
@@ -125,7 +143,16 @@ func (r *serverSideFlagsOnlyEnvStreamRepository) getReplayEvent() (eventsource.E
 		return nil, err
 	}
 
-	// panic if it's not an eventsource.Event - as this should be impossible
-	event := data.(eventsource.Event)
+	if data == nil {
+		// The store was not initialized when the query ran; see Replay. The caller sends no event.
+		return nil, nil
+	}
+	event, ok := data.(eventsource.Event)
+	if !ok {
+		// Should be impossible: the closure above returns either nil or a put event.
+		r.loggers.Errorf("Internal error: replay computation returned %T, not an eventsource.Event;"+
+			" sending no initial event", data)
+		return nil, nil
+	}
 	return event, nil
 }

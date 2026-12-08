@@ -233,6 +233,11 @@ type RedisConfig struct {
 	TLS      bool              `conf:"REDIS_TLS"`
 	Username string            `conf:"REDIS_USERNAME"`
 	Password string            `conf:"REDIS_PASSWORD"`
+
+	AtomicUpsert bool `conf:"REDIS_ATOMIC_UPSERT"`
+
+	ConnectTimeout ct.OptDuration `conf:"REDIS_CONNECT_TIMEOUT"`
+	ReadTimeout    ct.OptDuration `conf:"REDIS_READ_TIMEOUT"`
 }
 
 // ConsulConfig configures the optional Consul integration.

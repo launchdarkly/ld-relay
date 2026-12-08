@@ -7,7 +7,7 @@ on:
 
 jobs:
   go-versions:
-    uses: ./.github/workflows/go-versions.yml
+    uses: launchdarkly/gh-actions/.github/workflows/sdk-go-version-matrix.yml@main
 
   release-please:
     runs-on: ubuntu-latest
@@ -75,11 +75,11 @@ jobs:
           ssm_parameter_pairs: '/global/services/docker/public/username = DOCKER_USERNAME, /global/services/docker/public/token = DOCKER_TOKEN'
 
       - name: Setup Go ${{ needs.go-versions.outputs.latest }}
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ needs.go-versions.outputs.latest }}
 
-      - uses: launchdarkly/gh-actions/actions/persistent-stores@persistent-stores-v0.2.0
+      - uses: launchdarkly/gh-actions/actions/persistent-stores@persistent-stores-v0
         with:
           dynamodb: true
           redis: true
@@ -94,7 +94,7 @@ jobs:
           dry-run: 'false'
           token: ${{ secrets.GITHUB_TOKEN }}
           tag: ${{ needs.release-please.outputs.tag_name }}
-          update-major-tag: ${{ env.IS_DEFAULT_BRANCH }}
+          update-major-tag: 'true'
           update-latest-tag: ${{ env.IS_DEFAULT_BRANCH }}
 
       - name: Attest binary artifacts
