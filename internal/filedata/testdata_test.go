@@ -272,3 +272,17 @@ func rehash(dirPath string, envIDs ...config.EnvironmentID) {
 		panic(err)
 	}
 }
+
+// renameEnvFilesInArchive gives an environment's files a name that does not match the envID
+// embedded in its JSON, and recomputes the checksum over the resulting file names.
+func renameEnvFilesInArchive(dirPath string, from, to config.EnvironmentID, otherEnvIDs ...config.EnvironmentID) {
+	for _, paths := range [][2]string{
+		{envMetadataFilePath(dirPath, from), envMetadataFilePath(dirPath, to)},
+		{envSDKDataFilePath(dirPath, from), envSDKDataFilePath(dirPath, to)},
+	} {
+		if err := os.Rename(paths[0], paths[1]); err != nil {
+			panic(err)
+		}
+	}
+	rehash(dirPath, append([]config.EnvironmentID{to}, otherEnvIDs...)...)
+}

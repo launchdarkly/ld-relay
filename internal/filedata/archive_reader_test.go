@@ -1,7 +1,11 @@
 package filedata
 
 import (
+	"archive/tar"
+	"bytes"
+	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"testing"
 
@@ -154,4 +158,124 @@ func verifyAllEnvironmentData(t *testing.T, ar *archiveReader) {
 		sdkData, err := ar.GetEnvironmentSDKData(te.id())
 		verifyEnvironmentSDKData(t, te, sdkData)
 	}
+}
+
+func TestFailedReadRemovesTempDir(t *testing.T) {
+	// The file monitor retries a failed load, so any directory left behind by a failure accumulates in
+	// TMPDIR for as long as the archive stays invalid.
+	cases := []struct {
+		name  string
+		write func(t *testing.T, filePath string)
+	}{
+		{"malformed archive", func(_ *testing.T, filePath string) { writeMalformedArchive(filePath) }},
+		{"missing checksum file", func(t *testing.T, filePath string) {
+			writeArchive(t, filePath, false, removeChecksumFileFromArchive, allTestEnvs...)
+		}},
+		{"checksum mismatch", func(t *testing.T, filePath string) {
+			writeArchive(t, filePath, true, makeChecksumFileInvalidInArchive, allTestEnvs...)
+		}},
+		{"file not found", func(_ *testing.T, _ string) {}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			t.Setenv("TMPDIR", tempDir)
+			filePath := filepath.Join(t.TempDir(), "archive.tar")
+			c.write(t, filePath)
+
+			_, err := newArchiveReader(filePath)
+			require.Error(t, err)
+			requireNoArchiveTempDirs(t, tempDir)
+		})
+	}
+}
+
+func TestErrorWhenTempDirCannotBeCreated(t *testing.T) {
+	helpers.WithTempFile(func(filePath string) {
+		writeArchive(t, filePath, false, nil, allTestEnvs...)
+		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+
+		_, err := newArchiveReader(filePath)
+		require.Error(t, err)
+	})
+}
+
+func TestCloseRemovesTempDir(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("TMPDIR", tempDir)
+	filePath := filepath.Join(t.TempDir(), "archive.tar")
+	writeArchive(t, filePath, false, nil, allTestEnvs...)
+
+	ar, err := newArchiveReader(filePath)
+	require.NoError(t, err)
+	matches, _ := filepath.Glob(filepath.Join(tempDir, "ld-relay-*"))
+	require.Len(t, matches, 1)
+
+	ar.Close()
+	requireNoArchiveTempDirs(t, tempDir)
+}
+
+func requireNoArchiveTempDirs(t *testing.T, tempDir string) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(tempDir, "ld-relay-*"))
+	require.NoError(t, err)
+	require.Empty(t, matches, "archive reader left temporary directories behind")
+}
+
+func TestReadTarEnforcesAggregateLimits(t *testing.T) {
+	for _, params := range []struct {
+		name            string
+		fileSizes       []int
+		maxArchiveSize  int64
+		maxEntryCount   int
+		expectedMessage string
+	}{
+		{
+			name:            "archive size",
+			fileSizes:       []int{4, 4, 4},
+			maxArchiveSize:  10,
+			maxEntryCount:   3,
+			expectedMessage: "contents exceeded 10 bytes",
+		},
+		{
+			name:            "entry count",
+			fileSizes:       []int{1, 1, 1},
+			maxArchiveSize:  3,
+			maxEntryCount:   2,
+			expectedMessage: "more than 2 entries",
+		},
+	} {
+		t.Run(params.name, func(t *testing.T) {
+			archive := makeTarArchive(t, params.fileSizes...)
+
+			err := readTarWithLimits(bytes.NewReader(archive), t.TempDir(), params.maxArchiveSize, params.maxEntryCount)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), params.expectedMessage)
+		})
+	}
+}
+
+func TestReadTarAcceptsArchiveAtAggregateLimits(t *testing.T) {
+	archive := makeTarArchive(t, 2, 3)
+
+	err := readTarWithLimits(bytes.NewReader(archive), t.TempDir(), 5, 2)
+
+	require.NoError(t, err)
+}
+
+func makeTarArchive(t *testing.T, fileSizes ...int) []byte {
+	var data bytes.Buffer
+	tw := tar.NewWriter(&data)
+	for index, size := range fileSizes {
+		require.NoError(t, tw.WriteHeader(&tar.Header{
+			Name: fmt.Sprintf("file-%d", index),
+			Mode: 0o600,
+			Size: int64(size),
+		}))
+		_, err := tw.Write(make([]byte, size))
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	return data.Bytes()
 }
