@@ -15,6 +15,12 @@ const (
 	// This idea is that polling should react fairly quickly to changes, just as the event-based system did to preserve
 	// any use-cases that relied on it. In practice, much longer intervals could likely be chosen.
 	defaultMonitoringInterval = 1 * time.Second
+
+	// After a failed load, an unchanged file is retried only once every this many monitoring intervals.
+	// Each attempt expands the whole archive, so retrying an invalid file on every tick wastes I/O for
+	// as long as it stays invalid. The occasional retry still recovers from failures that had nothing
+	// to do with the file, such as TMPDIR being full or briefly unwritable.
+	failedLoadRetryMultiplier = 30
 )
 
 // ArchiveManager manages the file data source.
@@ -27,6 +33,7 @@ const (
 type ArchiveManager struct {
 	filePath           string
 	monitoringInterval time.Duration
+	failedRetryDelay   time.Duration
 	handler            UpdateHandler
 	lastKnownEnvs      map[config.EnvironmentID]environmentMetadata
 	loggers            ldlog.Loggers
@@ -66,6 +73,7 @@ func NewArchiveManager(
 	if am.monitoringInterval == 0 {
 		am.monitoringInterval = defaultMonitoringInterval
 	}
+	am.failedRetryDelay = am.monitoringInterval * failedLoadRetryMultiplier
 	am.loggers.SetPrefix("[FileDataSource]")
 
 	ar, err := newArchiveReader(filePath)
@@ -93,6 +101,7 @@ func (am *ArchiveManager) monitorForChanges(original os.FileInfo) {
 	defer ticker.Stop()
 
 	prevInfo := original
+	var lastFailure time.Time // zero while the last load succeeded
 
 	am.loggers.Infof(logMsgMonitoringStarted, am.filePath, am.monitoringInterval, original.Size(), original.ModTime())
 
@@ -110,23 +119,34 @@ func (am *ArchiveManager) monitorForChanges(original os.FileInfo) {
 				}
 				continue
 			}
-			if fileMayHaveChanged(prevInfo, nextInfo) {
-				am.loggers.Infof(logMsgFileChanged, am.filePath, nextInfo.Size(), nextInfo.ModTime())
+			changed := fileMayHaveChanged(prevInfo, nextInfo)
+			retryDue := !lastFailure.IsZero() && time.Since(lastFailure) >= am.failedRetryDelay
+			if changed || retryDue {
+				if changed {
+					am.loggers.Infof(logMsgFileChanged, am.filePath, nextInfo.Size(), nextInfo.ModTime())
+				} else {
+					am.loggers.Infof(logMsgRetryingLoad, am.filePath)
+				}
+				// Record the file as seen even if the load fails. A file that is still being copied over
+				// non-atomically changes size or mtime when the copy completes, so it is picked up on the
+				// next tick. A file that stays invalid is not expanded again until it changes or the
+				// retry delay passes.
+				prevInfo = nextInfo
 				reader, err := newArchiveReader(am.filePath)
 				if err != nil {
 					// A failure here might be a real failure, or it might be that the file is being copied
 					// over non-atomically so that we're seeing an invalid partial state.
-					am.loggers.Warnf(logMsgReloadError, err.Error())
+					am.loggers.Warnf(logMsgReloadError, err.Error(), am.failedRetryDelay)
+					lastFailure = time.Now()
 					continue
 				}
+				lastFailure = time.Time{}
 				am.loggers.Warnf(logMsgReloadedData, am.filePath)
 				am.updatedArchive(reader)
 				reader.Close()
 			} else {
 				am.loggers.Debugf(logMsgFileNotChanged, am.filePath, nextInfo.Size(), nextInfo.ModTime())
 			}
-
-			prevInfo = nextInfo
 		}
 	}
 }
@@ -144,6 +164,10 @@ func (am *ArchiveManager) updatedArchive(ar *archiveReader) {
 		envMetadata, err := ar.GetEnvironmentMetadata(envID)
 		if err != nil {
 			am.loggers.Errorf(logMsgBadEnvData, envID)
+			continue
+		}
+		if envMetadata.params.EnvID != envID {
+			am.loggers.Warnf(logMsgEnvHasWrongID, envMetadata.params.EnvID, envID)
 			continue
 		}
 		envName := envMetadata.params.Identifiers.GetDisplayName()
@@ -180,9 +204,9 @@ func (am *ArchiveManager) updatedArchive(ar *archiveReader) {
 	}
 	for envID, envData := range unusedEnvs {
 		// Delete any environments that are no longer in the file
-		am.loggers.Infof(logMsgDeleteEnv, envID, envData.params.Identifiers.GetDisplayName())
+		am.loggers.Infof(logMsgDeleteEnv, envData.params.EnvID, envData.params.Identifiers.GetDisplayName())
 		delete(am.lastKnownEnvs, envID)
-		am.handler.DeleteEnvironment(envID, envData.params.Identifiers.FilterKey)
+		am.handler.DeleteEnvironment(envData.params.EnvID, envData.params.Identifiers.FilterKey)
 	}
 }
 
