@@ -178,9 +178,7 @@ type ConcurrencyConfig struct {
 // variables, individual fields are not documented here; instead, see the `README.md` section on
 // configuration.
 type MainConfig struct {
-	ExitOnError                      bool                     `conf:"EXIT_ON_ERROR"`
 	ExitAlways                       bool                     `conf:"EXIT_ALWAYS"`
-	IgnoreConnectionErrors           bool                     `conf:"IGNORE_CONNECTION_ERRORS"`
 	StreamURI                        ct.OptURLAbsolute        `conf:"STREAM_URI"`
 	BaseURI                          ct.OptURLAbsolute        `conf:"BASE_URI"`
 	ClientSideBaseURI                ct.OptURLAbsolute        `conf:"CLIENT_SIDE_BASE_URI"`
@@ -260,6 +258,7 @@ type RedisConfig struct {
 	ClientCertificateFile string `conf:"REDIS_CLIENT_CERT_FILE"`
 	ClientKeyFile         string `conf:"REDIS_CLIENT_KEY_FILE"`
 	CAFile                string `conf:"REDIS_CA_FILE"`
+	TLSInsecureSkipVerify bool   `conf:"REDIS_TLS_INSECURE_SKIP_VERIFY"`
 
 	AtomicUpsert bool `conf:"REDIS_ATOMIC_UPSERT"`
 
@@ -275,8 +274,8 @@ func (c RedisConfig) TLSEnabled() bool {
 	return c.URL.IsDefined() && strings.EqualFold(c.URL.Get().Scheme, "rediss")
 }
 
-// hasTLSFiles is true if any certificate, key or CA file option is set.
-func (c RedisConfig) hasTLSFiles() bool {
+// HasTLSFiles is true if any certificate, key or CA file option is set.
+func (c RedisConfig) HasTLSFiles() bool {
 	return c.ClientCertificateFile != "" || c.ClientKeyFile != "" || c.CAFile != ""
 }
 
@@ -412,6 +411,29 @@ const (
 	SignalExporterOTLP = "otlp"
 	SignalExporterNone = "none"
 )
+
+// The OTEL_EXPORTER_OTLP_PROTOCOL values Relay accepts, with their specification names. The Go SDK
+// has no "http/json" exporter, so Relay warns about that value and sends protobuf over HTTP. An
+// OTLP/HTTP receiver must accept both encodings, so the configured endpoint still works.
+const (
+	OTLPProtocolGRPC         = "grpc"
+	OTLPProtocolHTTPProtobuf = "http/protobuf"
+	otlpProtocolHTTPJSON     = "http/json"
+)
+
+// ExportProtocol returns the OTLP transport for the exporters: OTLPProtocolGRPC or
+// OTLPProtocolHTTPProtobuf. Relay uses gRPC when the protocol is unset. Validation rejects
+// any value that this function does not map.
+func (c OpenTelemetryConfig) ExportProtocol() string {
+	switch protocol := strings.ToLower(strings.TrimSpace(c.Protocol)); protocol {
+	case "":
+		return OTLPProtocolGRPC
+	case otlpProtocolHTTPJSON:
+		return OTLPProtocolHTTPProtobuf
+	default:
+		return protocol
+	}
+}
 
 // ExportLogs reports whether Relay should export logs over OTLP.
 func (c OpenTelemetryConfig) ExportLogs() bool {

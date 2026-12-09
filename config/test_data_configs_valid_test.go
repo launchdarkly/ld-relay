@@ -74,6 +74,7 @@ func makeValidConfigs() []testDataValidConfig {
 		makeValidConfigExplicitOldDefaultBaseURI(),
 		makeValidConfigAutoConfig(),
 		makeValidConfigAutoConfigWithDatabase(),
+		makeValidConfigZeroInitTimeoutWithoutExitAlways(),
 		makeValidConfigMaxInboundPayloadSize("50KiB"),
 		makeValidConfigMaxInboundPayloadSize("7MiB"),
 		makeValidConfigMaxInboundPayloadSize("10GiB"),
@@ -84,6 +85,7 @@ func makeValidConfigs() []testDataValidConfig {
 		makeValidConfigRedisMinimal(),
 		makeValidConfigRedisAll(),
 		makeValidConfigRedisMTLS(),
+		makeValidConfigRedisTLSInsecureSkipVerify(),
 		makeValidConfigRedisURL(),
 		makeValidConfigRedisPortOnly(),
 		makeValidConfigRedisDockerPort(),
@@ -102,6 +104,8 @@ func makeValidConfigs() []testDataValidConfig {
 		makeValidConfigOTLPUnlimitedCardinality(),
 		makeValidConfigOTLPSignalsDisabled(),
 		makeValidConfigOTLPUnrecognizedSignalExporter(),
+		makeValidConfigOTLPProtocol("http/protobuf"),
+		makeValidConfigOTLPHTTPJSONProtocol(),
 		makeValidConfigOTLPNoEnvironmentStatus(),
 		makeValidConfigProxy(),
 	}
@@ -115,9 +119,7 @@ func makeValidConfigAllBaseProperties() testDataValidConfig {
 			BaseURI:                          newOptURLAbsoluteMustBeValid("http://base"),
 			ClientSideBaseURI:                newOptURLAbsoluteMustBeValid("http://clientbase"),
 			StreamURI:                        newOptURLAbsoluteMustBeValid("http://stream"),
-			ExitOnError:                      true,
 			ExitAlways:                       true,
-			IgnoreConnectionErrors:           true,
 			HeartbeatInterval:                ct.NewOptDuration(90 * time.Second),
 			MaxClientConnectionTime:          ct.NewOptDuration(30 * time.Minute),
 			MaxClientRequestBodySize:         mustOptBase2Bytes("5MiB"),
@@ -167,9 +169,7 @@ func makeValidConfigAllBaseProperties() testDataValidConfig {
 		"BASE_URI":                            "http://base",
 		"CLIENT_SIDE_BASE_URI":                "http://clientbase",
 		"STREAM_URI":                          "http://stream",
-		"EXIT_ON_ERROR":                       "1",
 		"EXIT_ALWAYS":                         "1",
-		"IGNORE_CONNECTION_ERRORS":            "1",
 		"HEARTBEAT_INTERVAL":                  "90s",
 		"MAX_CLIENT_CONNECTION_TIME":          "30m",
 		"MAX_CLIENT_REQUEST_BODY_SIZE":        "5MiB",
@@ -210,9 +210,7 @@ Port = 8333
 BaseUri = "http://base"
 ClientSideBaseUri = "http://clientbase"
 StreamUri = "http://stream"
-ExitOnError = 1
 ExitAlways = 1
-IgnoreConnectionErrors = 1
 HeartbeatInterval = 90s
 MaxClientConnectionTime = 30m
 MaxClientRequestBodySize = "5MiB"
@@ -376,6 +374,21 @@ FileDataSource = my-file-path
 	return c
 }
 
+func makeValidConfigZeroInitTimeoutWithoutExitAlways() testDataValidConfig {
+	c := testDataValidConfig{name: "init timeout of zero without exitAlways"}
+	c.makeConfig = func(c *Config) {
+		c.Main.InitTimeout = ct.NewOptDuration(0)
+	}
+	c.envVars = map[string]string{
+		"INIT_TIMEOUT": "0s",
+	}
+	c.fileContent = `
+[Main]
+InitTimeout = 0s`
+
+	return c
+}
+
 func makeValidConfigMaxInboundPayloadSize(size string) testDataValidConfig {
 	bytes, err := ct.NewOptBase2BytesFromString(size)
 	if err != nil {
@@ -506,6 +519,27 @@ Url = "rediss://redishost:6400"
 ClientCertificateFile = "/certs/client.pem"
 ClientKeyFile = "/certs/client.key"
 CAFile = "/certs/ca.pem"
+`
+	return c
+}
+
+func makeValidConfigRedisTLSInsecureSkipVerify() testDataValidConfig {
+	c := testDataValidConfig{name: "Redis - TLS insecure skip verify"}
+	c.makeConfig = func(c *Config) {
+		c.Redis = RedisConfig{
+			URL:                   newOptURLAbsoluteMustBeValid("rediss://redishost:6400"),
+			TLSInsecureSkipVerify: true,
+		}
+	}
+	c.envVars = map[string]string{
+		"USE_REDIS":                      "1",
+		"REDIS_URL":                      "rediss://redishost:6400",
+		"REDIS_TLS_INSECURE_SKIP_VERIFY": "true",
+	}
+	c.fileContent = `
+[Redis]
+Url = "rediss://redishost:6400"
+TLSInsecureSkipVerify = true
 `
 	return c
 }
@@ -933,6 +967,34 @@ Enabled = true
 TracesExporter = zipkin
 `
 	c.warnings = []string{warnUnrecognizedSignalExporter("OTEL_TRACES_EXPORTER", "zipkin")}
+	return c
+}
+
+func makeValidConfigOTLPProtocol(protocol string) testDataValidConfig {
+	c := testDataValidConfig{name: "OpenTelemetry - protocol " + protocol}
+	c.makeConfig = func(c *Config) {
+		c.OpenTelemetry = OpenTelemetryConfig{
+			Enabled:  true,
+			Protocol: protocol,
+		}
+	}
+	c.envVars = map[string]string{
+		"USE_OTLP":                    "1",
+		"OTEL_EXPORTER_OTLP_PROTOCOL": protocol,
+	}
+	c.fileContent = `
+[OpenTelemetry]
+Enabled = true
+Protocol = ` + protocol + `
+`
+	return c
+}
+
+// Relay does not implement "http/json", but the value is valid in the specification. It must not stop
+// Relay from starting, so validation only warns about it.
+func makeValidConfigOTLPHTTPJSONProtocol() testDataValidConfig {
+	c := makeValidConfigOTLPProtocol("http/json")
+	c.warnings = []string{warnOTLPHTTPJSONProtocol}
 	return c
 }
 

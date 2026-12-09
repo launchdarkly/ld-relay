@@ -15,6 +15,12 @@ const (
 	// This idea is that polling should react fairly quickly to changes, just as the event-based system did to preserve
 	// any use-cases that relied on it. In practice, much longer intervals could likely be chosen.
 	defaultMonitoringInterval = 1 * time.Second
+
+	// After a failed load, an unchanged file is retried only once every this many monitoring intervals.
+	// Each attempt expands the whole archive, so retrying an invalid file on every tick wastes I/O for
+	// as long as it stays invalid. The occasional retry still recovers from failures that had nothing
+	// to do with the file, such as TMPDIR being full or briefly unwritable.
+	failedLoadRetryMultiplier = 30
 )
 
 // ArchiveManager manages the file data source.
@@ -27,6 +33,7 @@ const (
 type ArchiveManager struct {
 	filePath           string
 	monitoringInterval time.Duration
+	failedRetryDelay   time.Duration
 	handler            UpdateHandler
 	lastKnownEnvs      map[config.EnvironmentID]environmentMetadata
 	logger             *slog.Logger
@@ -66,6 +73,7 @@ func NewArchiveManager(
 	if am.monitoringInterval == 0 {
 		am.monitoringInterval = defaultMonitoringInterval
 	}
+	am.failedRetryDelay = am.monitoringInterval * failedLoadRetryMultiplier
 
 	ar, err := newArchiveReader(filePath)
 	if err != nil {
@@ -92,6 +100,7 @@ func (am *ArchiveManager) monitorForChanges(original os.FileInfo) {
 	defer ticker.Stop()
 
 	prevInfo := original
+	var lastFailure time.Time // zero while the last load succeeded
 
 	am.logger.Info("monitoring data file for changes", "file", am.filePath, "interval", am.monitoringInterval, "size", original.Size(), "mtime", original.ModTime())
 
@@ -109,15 +118,29 @@ func (am *ArchiveManager) monitorForChanges(original os.FileInfo) {
 				}
 				continue
 			}
-			if fileMayHaveChanged(prevInfo, nextInfo) {
-				am.logger.Info("data file has changed", "file", am.filePath, "size", nextInfo.Size(), "mtime", nextInfo.ModTime())
+			changed := fileMayHaveChanged(prevInfo, nextInfo)
+			retryDue := !lastFailure.IsZero() && time.Since(lastFailure) >= am.failedRetryDelay
+			if changed || retryDue {
+				if changed {
+					am.logger.Info("data file has changed", "file", am.filePath, "size", nextInfo.Size(), "mtime", nextInfo.ModTime())
+				} else {
+					am.logger.Info("retrying data file load after earlier failure", "file", am.filePath)
+				}
+				// Record the file as seen even if the load fails. A file that is still being copied over
+				// non-atomically changes size or mtime when the copy completes, so it is picked up on the
+				// next tick; one that stays invalid is not expanded again until it changes or the retry
+				// delay passes.
+				prevInfo = nextInfo
 				reader, err := newArchiveReader(am.filePath)
 				if err != nil {
 					// A failure here might be a real failure, or it might be that the file is being copied
 					// over non-atomically so that we're seeing an invalid partial state.
-					am.logger.Warn("data file reload failed; file is invalid or possibly incomplete", "error", err)
+					am.logger.Warn("data file reload failed; file is invalid or possibly incomplete", "error", err,
+						"retryAfter", am.failedRetryDelay)
+					lastFailure = time.Now()
 					continue
 				}
+				lastFailure = time.Time{}
 				am.logger.Warn("reloaded data from file", "file", am.filePath)
 				am.updatedArchive(reader)
 				reader.Close()
@@ -145,6 +168,14 @@ func (am *ArchiveManager) updatedArchive(ar *archiveReader) {
 			am.logger.Error("found invalid data for environment; skipping this environment", "envID", envID)
 			continue
 		}
+		if envMetadata.params.EnvID != envID {
+			// The environment is registered under the ID inside the file, but tracked and later deleted
+			// under the ID from the file name. If they differed, a reload that dropped the file would
+			// delete the wrong ID and leave the registered environment behind.
+			am.logger.Warn("ignoring environment data whose envId did not match the archive file name",
+				"envId", envMetadata.params.EnvID, "fileNameEnvId", envID)
+			continue
+		}
 		envName := envMetadata.params.Identifiers.GetDisplayName()
 		delete(unusedEnvs, envID)
 		if old, found := am.lastKnownEnvs[envID]; found {
@@ -163,7 +194,20 @@ func (am *ArchiveManager) updatedArchive(ar *archiveReader) {
 				}
 			}
 			am.logger.Info("updated environment", "envID", envID, "envName", envName)
-			am.handler.UpdateEnvironment(ae)
+			if err := am.handler.UpdateEnvironment(ae); err != nil {
+				// The handler would not apply this environment, so do not advance what we have
+				// recorded for it. lastKnownEnvs is the only thing that decides whether a reload
+				// counts as a change: the check at the top of this loop compares each environment's
+				// version and data ID against the entry recorded here and skips it when both match.
+				//
+				// An operator correcting a refused environment by hand has no reason to bump its
+				// version, and the flag data it points at need not change either. Recording the
+				// refused archive's metadata would make the corrected file compare equal, so it
+				// would be skipped and the correction would never be applied. Leaving the previous
+				// entry in place means the corrected file still differs from it, so it is offered to
+				// the handler again.
+				continue
+			}
 		} else {
 			// Adding a new environment
 			ae := ArchiveEnvironment{Params: envMetadata.params}
@@ -173,15 +217,23 @@ func (am *ArchiveManager) updatedArchive(ar *archiveReader) {
 				continue
 			}
 			am.logger.Info("added environment", "envID", envID, "envName", envName)
-			am.handler.AddEnvironment(ae)
+			if err := am.handler.AddEnvironment(ae); err != nil {
+				// The handler refused the environment, so it does not exist as far as Relay is
+				// concerned. Recording its metadata would leave lastKnownEnvs claiming we have an
+				// environment we never created, and the next reload would take the update branch
+				// above and compare versions rather than trying to add it again. Recording nothing
+				// keeps it absent, so a corrected archive arrives here as a new environment.
+				continue
+			}
 		}
 		am.lastKnownEnvs[envID] = envMetadata
 	}
 	for envID, envData := range unusedEnvs {
 		// Delete any environments that are no longer in the file
-		am.logger.Info("removed environment", "envID", envID, "envName", envData.params.Identifiers.GetDisplayName())
+		// Delete under the ID the environment was registered with, not the map key.
+		am.logger.Info("removed environment", "envID", envData.params.EnvID, "envName", envData.params.Identifiers.GetDisplayName())
 		delete(am.lastKnownEnvs, envID)
-		am.handler.DeleteEnvironment(envID)
+		am.handler.DeleteEnvironment(envData.params.EnvID)
 	}
 }
 

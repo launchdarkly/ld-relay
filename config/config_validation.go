@@ -20,13 +20,15 @@ var (
 	errMaxClientRequestBodySize        = errors.New("max client request body size must be greater than zero")
 	errRedisConnectTimeout             = errors.New("connect timeout for Redis must be greater than zero")
 	errRedisReadTimeout                = errors.New("read timeout for Redis must be greater than zero")
+	errExitAlwaysWithoutInitTimeout    = errors.New("init timeout must be greater than zero when exitAlways is enabled")
 	errAutoConfWithoutDBDisambig       = errors.New(`when using auto-configuration with database storage, database prefix (or,` +
 		` if using DynamoDB, table name) must be specified and must contain "` + AutoConfigEnvironmentIDPlaceholder + `"`)
-	errOTLPInvalidProtocol          = errors.New(`OTLP protocol must be "grpc" or "http" (OTEL_EXPORTER_OTLP_PROTOCOL)`) //nolint:stylecheck
+	errOTLPInvalidProtocol          = errors.New(`OTLP protocol must be "grpc", "http/protobuf" or "http/json" (OTEL_EXPORTER_OTLP_PROTOCOL)`) //nolint:stylecheck
 	errOTLPNegativeCardinalityLimit = errors.New("metrics cardinality limit must not be negative; use 0 for no limit (OTEL_METRICS_CARDINALITY_LIMIT)")
 
 	errRedisURLWithHostAndPort                 = errors.New("please specify Redis URL or host/port, but not both")
-	errRedisClientCertWithoutKey               = errors.New("Redis client certificate and key must be specified together (REDIS_CLIENT_CERT_FILE and REDIS_CLIENT_KEY_FILE, or ClientCertificateFile and ClientKeyFile)") //nolint:staticcheck
+	errRedisClientCertWithoutKey               = errors.New("Redis client certificate and key must be specified together (REDIS_CLIENT_CERT_FILE and REDIS_CLIENT_KEY_FILE, or ClientCertificateFile and ClientKeyFile)")         //nolint:staticcheck
+	errRedisCAFileWithInsecureSkipVerify       = errors.New("Redis CA file cannot be used when TLS certificate verification is disabled (REDIS_CA_FILE and REDIS_TLS_INSECURE_SKIP_VERIFY, or CAFile and TLSInsecureSkipVerify)") //nolint:staticcheck
 	errRedisBadHostname                        = errors.New("invalid Redis hostname")
 	errConsulTokenAndTokenFile                 = errors.New("Consul token must be specified as either an inline value or a file, but not both") //nolint:staticcheck
 	errCacheKeyWithoutStore                    = errors.New("AUTO_CONFIG_CACHE_KEY requires Redis or DynamoDB to be enabled")
@@ -35,10 +37,10 @@ var (
 	errInvalidCredentialCleanupInterval        = fmt.Errorf("expired credential cleanup interval must be >= %s", minimumCredentialCleanupInterval)
 )
 
-const warnRedisTLSFilesWithoutTLS = "Redis client certificate, key or CA file was set, but TLS is not enabled " +
-	"(use REDIS_TLS or a rediss:// URL); these settings will be ignored"
-
 const warnMetricsCapacityBelowMinimum = "configured usage metrics event capacity of %d is below the minimum of %d; using %[2]d instead"
+
+const warnOTLPHTTPJSONProtocol = `OTEL_EXPORTER_OTLP_PROTOCOL is set to "http/json", which Relay does not` +
+	` implement; exporting protobuf over HTTP ("http/protobuf") instead`
 
 func warnUnrecognizedSignalExporter(varName, value string) string {
 	return fmt.Sprintf("%s is set to %q, which Relay does not implement; ignoring it and exporting"+
@@ -82,6 +84,7 @@ func ValidateConfig(c *Config, logger *slog.Logger) error {
 
 	validateConfigDefaultURLs(c)
 	validateConfigTLS(&result, c)
+	validateExitAlwaysInitTimeout(&result, c)
 	validateConfigEnvironments(&result, c)
 	validateConfigDatabases(&result, c, logger)
 	validateAutoConfigCache(&result, c)
@@ -123,6 +126,15 @@ func validateConfigDefaultURLs(c *Config) {
 func validateConfigTLS(result *ct.ValidationResult, c *Config) {
 	if c.Main.TLSEnabled && (c.Main.TLSCert == "" || c.Main.TLSKey == "") {
 		result.AddError(nil, errTLSEnabledWithoutCertOrKey)
+	}
+}
+
+// validateExitAlwaysInitTimeout rejects a non-positive initTimeout in one-shot mode. The SDK does not
+// wait at all for such a timeout and reports success, so Relay would exit 0 before any environment
+// had received flag data.
+func validateExitAlwaysInitTimeout(result *ct.ValidationResult, c *Config) {
+	if c.Main.ExitAlways && c.Main.InitTimeout.IsDefined() && c.Main.InitTimeout.GetOrElse(0) <= 0 {
+		result.AddError(nil, errExitAlwaysWithoutInitTimeout)
 	}
 }
 
@@ -247,8 +259,10 @@ func validateConfigDatabases(result *ct.ValidationResult, c *Config, logger *slo
 		if (c.Redis.ClientCertificateFile == "") != (c.Redis.ClientKeyFile == "") {
 			result.AddError(nil, errRedisClientCertWithoutKey)
 		}
-		if c.Redis.hasTLSFiles() && !c.Redis.TLSEnabled() {
-			logger.Warn(warnRedisTLSFilesWithoutTLS)
+		// With verification disabled, Go does not use the CA file. Reject the combination so that an
+		// operator does not think that the CA file protects the connection.
+		if c.Redis.CAFile != "" && c.Redis.TLSInsecureSkipVerify {
+			result.AddError(nil, errRedisCAFileWithInsecureSkipVerify)
 		}
 	}
 
@@ -287,9 +301,11 @@ func validateConfigDatabases(result *ct.ValidationResult, c *Config, logger *slo
 
 func validateConfigMetrics(result *ct.ValidationResult, c *Config, logger *slog.Logger) {
 	if c.OpenTelemetry.Enabled {
-		protocol := strings.ToLower(c.OpenTelemetry.Protocol)
-		if protocol != "" && protocol != "grpc" && protocol != "http" {
+		protocol := c.OpenTelemetry.ExportProtocol()
+		if protocol != OTLPProtocolGRPC && protocol != OTLPProtocolHTTPProtobuf {
 			result.AddError(nil, errOTLPInvalidProtocol)
+		} else if strings.EqualFold(strings.TrimSpace(c.OpenTelemetry.Protocol), otlpProtocolHTTPJSON) {
+			logger.Warn(warnOTLPHTTPJSONProtocol)
 		}
 		if limit := c.OpenTelemetry.MetricsCardinalityLimit; limit.IsDefined() && limit.GetOrElse(0) < 0 {
 			result.AddError(nil, errOTLPNegativeCardinalityLimit)

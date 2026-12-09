@@ -1,4 +1,4 @@
-name: Security Scan (Alpine)
+name: Security Scan (Alpine, v8)
 
 on:
   schedule:
@@ -8,17 +8,17 @@ jobs:
   scan-relay:
     strategy:
       matrix:
-        tag: ["latest", "latest-alpine", "v9", "v9-alpine"]
+        tag: ['v8', 'v8-alpine']
       fail-fast: false
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ vars.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_RO_TOKEN }}
-      - uses: docker/scout-action@f8c776824083494ab0d56b8105ba2ca85c86e4de # v1.18.2
+      - uses: docker/scout-action@b265cd48f8a1451d2680815b3e8dc4ed65ee16e7 # v1.30.0
         with:
           command: cves
           image: launchdarkly/ld-relay:${{ matrix.tag }}

@@ -30,13 +30,25 @@ Others are for functionality that is specific to the Relay Proxy.
 
 Making a `GET` request to the URL path `/status` provides JSON information about the Relay Proxy's configured environments. There is no authentication required for this request.
 
+`sdkKeys` and `mobileKeys` list every credential the environment accepts, because an environment can
+accept several SDK keys at once -- during a key rotation, for instance. Each entry carries the
+non-secret `key` identifier, the obscured `value`, and an `expiry` in Unix milliseconds when the key
+is due to stop working. The scalar `sdkKey` and `mobileKey` fields name which entry is the anchor
+that owns the connection to LaunchDarkly, and which mobile key is used where only one can be.
+
 ```json
 {
   "environments": {
     "environment1": {
       "sdkKey": "sdk-********-****-****-****-*******99999",
+      "sdkKeys": [
+        { "key": "default", "value": "sdk-********-****-****-****-*******99999" }
+      ],
       "envId": "999999999999999999999999",
       "mobileKey": "mob-********-****-****-****-*******99999",
+      "mobileKeys": [
+        { "key": "default", "value": "mob-********-****-****-****-*******99999" }
+      ],
       "status": "connected",
       "connectionStatus": {
         "state": "VALID",
@@ -56,8 +68,14 @@ Making a `GET` request to the URL path `/status` provides JSON information about
     },
     "environment2": {
       "sdkKey": "sdk-********-****-****-****-*******99999",
+      "sdkKeys": [
+        { "key": "default", "value": "sdk-********-****-****-****-*******99999" }
+      ],
       "envId": "999999999999999999999999",
       "mobileKey": "mob-********-****-****-****-*******99999",
+      "mobileKeys": [
+        { "key": "default", "value": "mob-********-****-****-****-*******99999" }
+      ],
       "status": "connected",
       "connectionStatus": {
         "state": "INTERRUPTED",
@@ -84,6 +102,7 @@ Making a `GET` request to the URL path `/status` provides JSON information about
     "state": "VALID",
     "stateSince": 10000000
   },
+  "refusedEnvironments": [],
   "status": "healthy",
   "version": "5.11.1",
   "clientVersion": "4.17.2"
@@ -115,6 +134,11 @@ The status properties are defined as follows:
     - A non-`VALID` state does not stop flag serving: the environments the Relay Proxy already knows about keep their own connections to LaunchDarkly. What it means is that the Relay Proxy is no longer learning about *changes* to the environment list, so it may be serving a configuration that is out of date.
     - `"INITIALIZING"` with a `lastError` present means the Relay Proxy has never completed a connection to the configuration stream. If it is nonetheless serving environments, they came from the [persistent auto-config cache](configuration.md#file-section-autoconfig), so treat their configuration as potentially stale.
     - Because a broken configuration stream leaves flag serving intact, the top-level `status` does **not** become `"degraded"` for it. A monitor that cares about configuration freshness should check this property directly, for example with `?expect=autoConfigStatus.state=VALID`.
+- The `refusedEnvironments` property lists environments whose configuration the Relay Proxy would not accept. Each entry has an `envId`, a short `reason` (the detail is in the Relay Proxy's log, because this endpoint is unauthenticated), and a `serving` boolean. Entries are sorted by `envId`.
+    - **Read `serving` before treating an entry as an outage.** `false` means the Relay Proxy has no configuration for that environment at all: it is absent from `environments` and SDKs presenting its credentials get `401`. `true` means the Relay Proxy refused an *update* for an environment it already had, so that environment also appears under `environments` and goes on serving the credentials it had before; its flag data is current and only the refused configuration is unapplied.
+    - Nothing else in this document reports either case: the connection to LaunchDarkly is working, the rest of the configuration applied, and so both the top-level `status` and `autoConfigStatus.state` stay healthy. Check this property to detect the condition, for example with `?expect=refusedEnvironments[count]=0`, which returns `200` while nothing is refused and `412` when anything is. To alert only on environments that are not served, use `?expect=refusedEnvironments[serving=false].serving=false` instead. That check runs the other way round from the others on this page: it returns `200` when at least one environment is refused and not served, and `412` when none is, so alert on `200`.
+    - The property is always present, and is an empty array when nothing is refused, so a monitor does not have to tell an empty list apart from a Relay Proxy too old to report one.
+    - The Relay Proxy retires an entry as soon as it receives a configuration for that environment that it can use, or when the environment is removed from the configuration.
 - The top-level `status` property for the entire Relay Proxy is `"healthy"` if all of the environments are `"connected"`, or `"degraded"` if any of the environments is `"disconnected"`.
     - In [automatic configuration mode](configuration.md#file-section-autoconfig), this value can also be `"degraded"` if the Relay Proxy is still starting up and has not yet received environment configurations from LaunchDarkly.
     - When Big Segments are enabled, this value will also be `"degraded"` if the Big Segments status has an `available` property of `false` (indicating a database error), or if `potentiallyStale` is `true` (meaning Big Segments are potentially not fully synchronized) _and_ the configuration setting `bigSegmentsStaleAsDegraded` is enabled.
@@ -153,12 +177,19 @@ The response is a single environment status object (not wrapped in an `"environm
 ```json
 {
   "sdkKey": "sdk-********-****-****-****-*******99999",
+  "sdkKeys": [
+    { "key": "default", "value": "sdk-********-****-****-****-*******99999" },
+    { "key": "rotated-out", "value": "sdk-********-****-****-****-*******11111", "expiry": 1700000900000 }
+  ],
   "envId": "507f1f77bcf86cd799439011",
   "envKey": "production",
   "envName": "Production",
   "projKey": "my-app",
   "projName": "My Application",
   "mobileKey": "mob-********-****-****-****-*******99999",
+  "mobileKeys": [
+    { "key": "default", "value": "mob-********-****-****-****-*******99999" }
+  ],
   "status": "connected",
   "connectionStatus": {
     "state": "VALID",
@@ -213,7 +244,7 @@ Each `expect` clause is a path into the response body, a comparison operator, an
 expect=<path><operator><value>
 ```
 
-The parameter can be repeated; all clauses must hold for the request to be considered satisfied (they are combined with logical AND).
+The parameter can be repeated, up to 100 times per request; all clauses must hold for the request to be considered satisfied (they are combined with logical AND).
 
 ```shell
 # Is the whole Relay Proxy healthy?
@@ -228,6 +259,21 @@ curl -fsS 'http://localhost:8030/status?expect=autoConfigStatus.state=VALID'
 
 With `curl -f`, a non-2xx response makes `curl` exit non-zero, so a shell script can branch on the exit code with no body parsing at all.
 
+**Readiness probes.** Because the status code is the verdict, a Kubernetes `httpGet` probe can use `expect` directly. This matters for the distroless Docker images, which have no shell for an `exec` probe. The following probe marks a pod ready once the Relay Proxy has at least one environment and nothing is still starting up:
+
+```yaml
+readinessProbe:
+  httpGet:
+    path: /status?expect=environments[count]!=0&expect=environments[*].connectionStatus.state!=INITIALIZING&expect=environments[*].dataStoreStatus.state!=INITIALIZING&expect=autoConfigStatus.state!=INITIALIZING
+    port: 8030
+```
+
+The `environments[count]!=0` clause is necessary. The wildcard clauses hold on an empty `environments` map, so without it a Relay Proxy in automatic configuration mode would be marked ready before it received any environments.
+
+The `autoConfigStatus` clause applies only in [automatic configuration mode](configuration.md#file-section-autoconfig). In manual configuration mode the property is absent, so that clause never holds; leave it out there.
+
+Prefer this over `expect=status=healthy` for readiness. The top-level `status` also becomes `"degraded"` when an environment has been disconnected for longer than `disconnectedStatusTime`, so during a LaunchDarkly outage every pod would be removed from the Service at once. The probe above checks only for startup, so a pod that has initialized stays ready while it keeps serving the flag data it already has.
+
 **Encode the query string properly.** A clause containing a raw `;`, or a `%` that does not begin a valid escape, makes the query string undecodable, and the Relay Proxy answers `400` rather than evaluating the clauses that happened to survive. This matters most where you are hand-encoding a bracket-quoted environment key; let your tooling encode the value (`curl --get --data-urlencode "expect=..."`) instead of assembling the URL by hand.
 
 **Path syntax:**
@@ -237,7 +283,10 @@ With `curl -f`, a non-2xx response makes `curl` exit non-zero, so a shell script
 - Use dotted segments for nested objects: `connectionStatus.state`, `bigSegmentStatus.available`, `autoConfigStatus.lastError.kind`.
 - `autoConfigStatus` is only addressable on `/status`, since the per-environment routes return a single environment object. Outside automatic configuration mode the Relay Proxy omits the block, so a clause on it returns `412` (see the `422`-versus-`412` note below) rather than `422`.
 - For a map key that contains a dot or other punctuation, bracket-quote it: `environments["my.env"].status`.
-- Arrays can be addressed by index (`somearray[0].field`) or by matching a field within an element (`somearray[field=value].otherField`). No field of the current status document is an array; this syntax exists so that selectors keep working when one becomes an array, and addressing a field that is not an array today returns `422`.
+- Arrays can be addressed by index (`somearray[0].field`) or by matching a field within an element (`somearray[field=value].otherField`). The array fields are `sdkKeys` and `mobileKeys` on an environment, and `refusedEnvironments` on `/status`. Addressing a field that is not an array returns `422`. Prefer the matching form over the index form for `sdkKeys` and `mobileKeys`: the order of their entries is unspecified, so an index addresses a different key from one request to the next.
+- `[*]` addresses every entry of a map or an array: `environments[*].connectionStatus.state!=INITIALIZING` holds only if it holds for each environment. An entry that is missing the field does not satisfy the clause, the same as any absent field. An empty map or array satisfies the clause, because no entry fails it: `refusedEnvironments[*].serving=true` holds when nothing is refused. If an empty collection should fail, add a `[count]!=0` clause, as the readiness probe below does. If the collection itself is absent, for example under an environment that is not configured, the clause does not hold. Wildcards can be nested, for example `environments[*].sdkKeys[*].value`. To address a map key that is literally `*`, quote it: `environments["*"]`.
+- `[count]` is the number of entries in a map or an array, compared as an integer: `environments[count]!=0`, `refusedEnvironments[count]=0`. It must be the last step of the path. It can follow a wildcard, as in `environments[*].sdkKeys[count]=1`.
+- `[*]` or `[count]` on an object or a single value returns `422`, and so does `[count]` anywhere except at the end of the path.
 
 **Operators and comparison:**
 
@@ -248,8 +297,8 @@ With `curl -f`, a non-2xx response makes `curl` exit non-zero, so a shell script
 
 Every clause is evaluated, so one request reports everything you need to fix. The response code is the most serious outcome across all of the clauses, in the order below.
 
-- `400 Bad Request` - a clause could not be read as `<path><operator><value>` at all: no operator, no path before the operator, or a malformed `[...]` selector. A present-but-empty value (`?expect=`) is one of these. This also covers a query string the Relay Proxy cannot decode: if any part of it is unreadable, the whole request is rejected rather than the clauses that survived being judged on their own, so an assertion is never silently skipped.
-- `422 Unprocessable Content` - a clause was read successfully, but names something the Relay Proxy cannot evaluate: an operator other than `=` or `!=`, a field that does not exist in the status document, or a path that stops on an object rather than on a single value.
+- `400 Bad Request` - a clause could not be read as `<path><operator><value>` at all: no operator, no path before the operator, or a malformed `[...]` selector. A present-but-empty value (`?expect=`) is one of these. It is also the answer when a request has more than 100 clauses; then no clause is evaluated, and the body reports the reason in `error`. This also covers a query string the Relay Proxy cannot decode: if any part of it is unreadable, the whole request is rejected rather than the clauses that survived being judged on their own, so an assertion is never silently skipped.
+- `422 Unprocessable Content` - a clause was read successfully, but names something the Relay Proxy cannot evaluate: an operator other than `=` or `!=`, a field that does not exist in the status document, a path that stops on an object rather than on a single value, or a `[*]` or `[count]` in a place it cannot apply.
 - `412 Precondition Failed` - every clause was evaluable and at least one did not hold. (`412`, rather than `503`, is used so that an unmet assertion is distinguishable from the Relay Proxy not yet being initialized, which the per-environment routes report as `503`.)
 - `200 OK` - every clause held.
 
@@ -259,15 +308,17 @@ On the per-environment routes, an unknown environment or filter (`404`) or an un
 
 - `connexionStatus.state=VALID` returns `422`: there is no such field, so the assertion can never be answered. This is almost always a typo.
 - `environments.my-env.status=connected` returns `412` when `my-env` is not a configured environment. Any environment key is addressable, so this is a well-formed question whose answer is "no".
-- `bigSegmentStatus.available=true` returns `412` on an environment with no big segment store, and `expiringSdkKey=...` returns `412` when no key is expiring. Both fields are real but are omitted when they have no value.
+- `bigSegmentStatus.available=true` returns `412` on an environment with no big segment store, and `mobileKey=...` returns `412` on an environment with no mobile key. Both fields are real but are omitted when they have no value.
+- `sdkKeys[key=some-name].value=...` returns `412` when the environment accepts no key by that name. The array is real and addressable, so a selector that matches nothing is a well-formed question rather than a caller error.
 
-When `expect` is supplied, the response body is a summary of the evaluation rather than the usual status document; the HTTP status code is the contract, and the body is for debugging. Clauses appear in the order you supplied them. A clause that was evaluated reports `expected`, `actual`, and `ok`; a clause that could not be evaluated reports `problem` instead:
+When `expect` is supplied, the response body is a summary of the evaluation rather than the usual status document; the HTTP status code is the contract, and the body is for debugging. Clauses appear in the order you supplied them. A clause that was evaluated reports `expected`, `actual`, and `ok`; a clause that could not be evaluated reports `problem` instead. A `[*]` clause that did not hold also reports `at`, the path to the first entry that failed, with map keys in sorted order; `actual` is then that entry's value. A `[*]` clause that held omits `actual`, since the entries can differ:
 
 ```json
 {
   "satisfied": false,
   "results": [
     { "expr": "status=healthy", "expected": "healthy", "actual": "degraded", "ok": false },
+    { "expr": "environments[*].connectionStatus.state!=INITIALIZING", "expected": "INITIALIZING", "actual": "INITIALIZING", "at": "environments.env2", "ok": false },
     { "expr": "connexionStatus.state=VALID", "problem": "unknown field \"connexionStatus\"", "ok": false },
     { "expr": "status>=healthy", "problem": "operator \">=\" is not supported; use \"=\" or \"!=\"", "ok": false }
   ]
@@ -312,9 +363,14 @@ All of these require an `Authorization` header whose value is the SDK key.
 | `/flags`                     | `GET`  |     `stream.`     | SSE stream for flag data (older SDKs)    |
 | `/sdk/flags`                 | `GET`  |      `sdk.`       | Polling endpoint for [PHP SDK](./php.md) |
 | `/sdk/flags/{flagKey}`       | `GET`  |      `sdk.`       | Polling endpoint for [PHP SDK](./php.md) |
+| `/sdk/latest-all`            | `GET`  |      `sdk.`       | FDv1 polling endpoint                    |
+| `/sdk/poll`                  | `GET`  |      `sdk.`       | FDv2 polling endpoint                    |
 | `/sdk/segments/{segmentKey}` | `GET`  |      `sdk.`       | Polling endpoint for [PHP SDK](./php.md) |
+| `/sdk/stream`                | `GET`  |     `stream.`     | FDv2 SSE stream                          |
 
-For server-side SDKs other than PHP, the Relay Proxy does not support polling mode, only streaming.
+Server-side SDKs other than PHP poll through `/sdk/poll` when they use the FDv2 data system, and through `/sdk/latest-all` when they use FDv1 polling. An FDv2 SDK that falls back to FDv1 also polls `/sdk/latest-all`. That endpoint returns the full data set as `{"flags": {...}, "segments": {...}}`, and returns 304 when the `If-None-Match` header matches the current `Etag`. It returns 503 until the Relay Proxy has flag data for the environment, so the SDK does not start with an empty data set.
+
+When the [initialization concurrency limit](./configuration.md#file-section-concurrency) is configured, each full data set that `/sdk/latest-all`, `/sdk/poll`, or `/sdk/stream` delivers counts against it. A 304 reply from `/sdk/latest-all` and an up-to-date reply from `/sdk/poll` are not counted. The polling endpoints return 503 when no slot is free, and `/sdk/stream` closes the connection so the SDK retries.
 
 The `GET`/`REPORT` endpoints will return a 401 error if the `Authorization` header does not match an SDK key that is known to the Relay Proxy, just as the actual LaunchDarkly service endpoints would do for an invalid SDK key. They will return a 503 error if the Relay Proxy has not yet successfully obtained feature flag data from LaunchDarkly for the specified environment (either because it is still starting up, or because of a service outage or network interruption). In [automatic configuration mode](configuration.md#file-section-autoconfig), they will return a 503 error if the Relay Proxy has not yet received its configuration from LaunchDarkly.
 
@@ -361,5 +417,14 @@ These endpoints also support the `OPTION` method to enable CORS requests from br
 | `/sdk/evalx/{envId}/users/{contextBase64}`    |  `GET`   |   `clientsdk.`    | Alternate name for `/sdk/evalx/{envId}/contexts/{contextBase64}` used by older SDKs  |
 | `/sdk/evalx/{envId}/users`                    | `REPORT` |   `clientsdk.`    | Alternate name for `/sdk/evalx/{envId}/contexts` used by older SDKs                  |
 | `/sdk/goals/{envId}`                          |  `GET`   |   `clientsdk.`    | Provides goals data used by JS SDK                                                   |
+
+The FDv2 endpoints below serve both mobile and JavaScript SDKs. The credential goes in the `Authorization` header, or in an `auth` query parameter for browsers that cannot set headers. The Relay Proxy treats a credential that starts with `mob-` as a mobile key, and any other value as a client-side environment ID. Unlike the other client-side JavaScript endpoints, these return 401 for an unrecognized credential.
+
+| Endpoint                           |  Method  | Proxied Subdomain | Description                                                        |
+|------------------------------------|:--------:|:-----------------:|--------------------------------------------------------------------|
+| `/sdk/poll/eval/{contextBase64}`   |  `GET`   |   `clientsdk.`    | FDv2 polling endpoint that evaluates all flags for the context     |
+| `/sdk/poll/eval`                   |  `POST`  |   `clientsdk.`    | Same as above, with the context as a JSON request body             |
+| `/sdk/stream/eval/{contextBase64}` |  `GET`   |  `clientstream.`  | FDv2 SSE stream that sends a `ping` event when flag data changes   |
+| `/sdk/stream/eval`                 |  `POST`  |  `clientstream.`  | Same as above, with the context as a JSON request body             |
 
 The `GET`/`REPORT` endpoints return a 404 error if the environment ID is not recognized by Relay. This is different from the server-side and mobile endpoints, which return 401 for an unrecognized credential; it is consistent with the behavior of the corresponding LaunchDarkly service endpoints for client-side JavaScript SDKs.

@@ -14,6 +14,8 @@ func makeInvalidConfigs() []testDataInvalidConfig {
 		makeInvalidConfigCredentialCleanupInterval("0s"),
 		makeInvalidConfigCredentialCleanupInterval("-1s"),
 		makeInvalidConfigCredentialCleanupInterval("99ms"),
+		makeInvalidConfigExitAlwaysInitTimeout("0s"),
+		makeInvalidConfigExitAlwaysInitTimeout("-1s"),
 		makeInvalidConfigTLSWithNoCertOrKey(),
 		makeInvalidConfigTLSWithNoCert(),
 		makeInvalidConfigTLSWithNoKey(),
@@ -37,6 +39,7 @@ func makeInvalidConfigs() []testDataInvalidConfig {
 		makeInvalidConfigRedisConflictingParams(),
 		makeInvalidConfigRedisNoPrefix(),
 		makeInvalidConfigRedisClientCertWithoutKey(),
+		makeInvalidConfigRedisCAFileWithInsecureSkipVerify(),
 		makeInvalidConfigRedisAutoConfNoPrefix(),
 		makeInvalidConfigConsulNoPrefix(),
 		makeInvalidConfigConsulAutoConfNoPrefix(),
@@ -44,7 +47,8 @@ func makeInvalidConfigs() []testDataInvalidConfig {
 		makeInvalidConfigDynamoDBNoPrefixOrTableName(),
 		makeInvalidConfigDynamoDBAutoConfNoPrefixOrTableName(),
 		makeInvalidConfigMultipleDatabases(),
-		makeInvalidConfigOTLPInvalidProtocol(),
+		makeInvalidConfigOTLPInvalidProtocol("websocket"),
+		makeInvalidConfigOTLPInvalidProtocol("http"),
 		makeInvalidConfigOTLPNegativeCardinalityLimit(),
 		makeInvalidConfigMaxClientRequestBodySize("0B"),
 		makeInvalidConfigRedisTimeout("ConnectTimeout", "REDIS_CONNECT_TIMEOUT", errRedisConnectTimeout),
@@ -82,6 +86,18 @@ func makeInvalidConfigMissingSDKKey() testDataInvalidConfig {
 MobileKey = mob-xxx
 `
 	c.fileError = `SDK key is required for environment "envname"`
+	return c
+}
+
+func makeInvalidConfigExitAlwaysInitTimeout(timeout string) testDataInvalidConfig {
+	c := testDataInvalidConfig{name: "exitAlways with init timeout " + timeout}
+	c.envVarsError = errExitAlwaysWithoutInitTimeout.Error()
+	c.envVars = map[string]string{"EXIT_ALWAYS": "1", "INIT_TIMEOUT": timeout}
+	c.fileContent = `
+[Main]
+ExitAlways = true
+InitTimeout = ` + timeout + `
+`
 	return c
 }
 
@@ -353,6 +369,24 @@ ClientCertificateFile = /certs/client.pem
 	return c
 }
 
+func makeInvalidConfigRedisCAFileWithInsecureSkipVerify() testDataInvalidConfig {
+	c := testDataInvalidConfig{name: "Redis - CA file with insecure skip verify"}
+	c.envVarsError = errRedisCAFileWithInsecureSkipVerify.Error()
+	c.envVars = map[string]string{
+		"USE_REDIS":                      "1",
+		"REDIS_URL":                      "rediss://localhost:6379",
+		"REDIS_CA_FILE":                  "/certs/ca.pem",
+		"REDIS_TLS_INSECURE_SKIP_VERIFY": "true",
+	}
+	c.fileContent = `
+[Redis]
+URL = rediss://localhost:6379
+CAFile = /certs/ca.pem
+TLSInsecureSkipVerify = true
+`
+	return c
+}
+
 func makeInvalidConfigRedisNoPrefix() testDataInvalidConfig {
 	c := testDataInvalidConfig{name: "Redis - multiple environments, prefix not defined"}
 	c.envVarsError = errEnvWithoutDBDisambiguation("env2", false).Error()
@@ -492,17 +526,17 @@ Enabled = true
 	return c
 }
 
-func makeInvalidConfigOTLPInvalidProtocol() testDataInvalidConfig {
-	c := testDataInvalidConfig{name: "OTLP - invalid protocol"}
+func makeInvalidConfigOTLPInvalidProtocol(protocol string) testDataInvalidConfig {
+	c := testDataInvalidConfig{name: "OTLP - invalid protocol " + protocol}
 	c.envVarsError = errOTLPInvalidProtocol.Error()
 	c.envVars = map[string]string{
 		"USE_OTLP":                    "1",
-		"OTEL_EXPORTER_OTLP_PROTOCOL": "websocket",
+		"OTEL_EXPORTER_OTLP_PROTOCOL": protocol,
 	}
 	c.fileContent = `
 [OpenTelemetry]
 Enabled = true
-Protocol = websocket
+Protocol = ` + protocol + `
 `
 	return c
 }

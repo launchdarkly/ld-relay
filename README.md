@@ -2,7 +2,6 @@
 
 [![Actions Status](https://github.com/launchdarkly/ld-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/launchdarkly/ld-relay/actions/workflows/ci.yml)
 [![Actions Status](https://github.com/launchdarkly/ld-relay/actions/workflows/daily-integration-tests.yml/badge.svg)](https://github.com/launchdarkly/ld-relay/actions/workflows/daily-integration-tests.yml)
-[![Actions Status](https://github.com/launchdarkly/ld-relay/actions/workflows/daily-security-scan-alpine.yml/badge.svg)](https://github.com/launchdarkly/ld-relay/actions/workflows/daily-security-scan-alpine.yml)
 [![Actions Status](https://github.com/launchdarkly/ld-relay/actions/workflows/daily-security-scan-distroless.yml/badge.svg)](https://github.com/launchdarkly/ld-relay/actions/workflows/daily-security-scan-distroless.yml)
 [![Actions Status](https://github.com/launchdarkly/ld-relay/actions/workflows/daily-installation-test.yml/badge.svg)](https://github.com/launchdarkly/ld-relay/actions/workflows/daily-installation-test.yml)
 [![Docker Pulls](https://img.shields.io/docker/pulls/launchdarkly/ld-relay)](https://hub.docker.com/r/launchdarkly/ld-relay)
@@ -23,6 +22,8 @@ To learn more about appropriate use cases for the Relay Proxy, read [Determining
 
 
 ## Getting started
+
+**EU and Federal environments:** Relay Proxy v9 connects to LaunchDarkly using the [Runtime Delivery Network (RDN)](https://docs.launchdarkly.com/sdk/features/runtime-delivery-network), which is not currently available in LaunchDarkly EU or Federal environments. Use Relay Proxy v8.x until RDN is available in your environment.
 
 To learn more about setting up the Relay Proxy, read [Implementing the Relay Proxy](https://docs.launchdarkly.com/home/relay-proxy/implementing).
 
