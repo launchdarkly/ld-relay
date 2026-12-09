@@ -77,6 +77,7 @@ require (
 )
 
 require (
+	github.com/Azure/go-ntlmssp v0.1.1 // indirect
 	github.com/aws/aws-sdk-go-v2/service/signin v1.0.8 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
@@ -96,8 +97,7 @@ require (
 	github.com/josharian/intern v1.0.0 // indirect
 	github.com/launchdarkly/ccache v1.1.0 // indirect
 	github.com/launchdarkly/go-jsonstream/v4 v4.0.0 // indirect
-	github.com/launchdarkly/go-ntlm-proxy-auth v1.0.3 // indirect
-	github.com/launchdarkly/go-ntlmssp v1.0.3 // indirect
+	github.com/launchdarkly/go-ntlm-proxy-auth v1.0.5 // indirect
 	github.com/launchdarkly/go-sdk-common/v4 v4.0.0 // indirect
 	github.com/launchdarkly/go-semver v1.0.3 // indirect
 	github.com/mailru/easyjson v0.7.7 // indirect
