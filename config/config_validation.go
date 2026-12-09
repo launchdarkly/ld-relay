@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	ct "github.com/launchdarkly/go-configtypes"
@@ -48,6 +49,19 @@ func errEnvWithoutDBDisambiguation(envName string, canUseTableName bool) error {
 		return fmt.Errorf("environment %q does not have a prefix or table name specified for database storage", envName)
 	}
 	return fmt.Errorf("environment %q does not have a prefix specified for database storage", envName)
+}
+
+func errEnvsShareDBNamespace(envName1, envName2 string, ns dbNamespace, isDynamoDB bool) error {
+	if isDynamoDB {
+		prefix := fmt.Sprintf("prefix %q", ns.prefix)
+		if ns.prefix == "" {
+			prefix = "no prefix"
+		}
+		return fmt.Errorf("environments %q and %q both use DynamoDB table %q with %s; each environment must"+
+			" have a different prefix or table name", envName1, envName2, ns.tableName, prefix)
+	}
+	return fmt.Errorf("environments %q and %q both use database prefix %q; each environment must have a"+
+		" different prefix", envName1, envName2, ns.prefix)
 }
 
 func errFilterUnknownProject(projKey string) error {
@@ -310,6 +324,7 @@ func validateConfigDatabases(result *ct.ValidationResult, c *Config, loggers ldl
 				result.AddError(nil, errEnvWithoutDBDisambiguation(name, c.DynamoDB.Enabled))
 			}
 		}
+		validateDistinctDBNamespaces(result, c)
 
 	case c.AutoConfig.Key.Defined():
 		// Same as previous case, except that in auto-config mode we must assume that there are multiple environments.
@@ -317,6 +332,50 @@ func validateConfigDatabases(result *ct.ValidationResult, c *Config, loggers ldl
 			(!c.DynamoDB.Enabled || !strings.Contains(c.AutoConfig.EnvDatastoreTableName, AutoConfigEnvironmentIDPlaceholder)) {
 			result.AddError(nil, errAutoConfWithoutDBDisambig)
 		}
+	}
+}
+
+// dbNamespace identifies the set of database keys an environment reads and writes. tableName is only
+// used for DynamoDB.
+type dbNamespace struct {
+	tableName string
+	prefix    string
+}
+
+// validateDistinctDBNamespaces reports an error for each pair of environments that would share database
+// keys. Environments that share keys overwrite each other's flag data and Big Segment sync state.
+//
+// Environments with no prefix (and, for DynamoDB, no table name of their own) are skipped, because they
+// already fail validation with errEnvWithoutDBDisambiguation.
+func validateDistinctDBNamespaces(result *ct.ValidationResult, c *Config) {
+	// Sort the names so that the error names the same two environments on every run.
+	names := make([]string, 0, len(c.Environment))
+	for name := range c.Environment {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	owners := make(map[dbNamespace]string, len(names))
+	for _, name := range names {
+		e := c.Environment[name]
+		if e.Prefix == "" && (!c.DynamoDB.Enabled || e.TableName == "") {
+			continue
+		}
+		// This mirrors sdks.GetDynamoDBBasicProperties. For Redis and Consul there is one database for all
+		// environments, so the prefix alone identifies the namespace. A non-empty prefix is used as-is by
+		// every store, so the stores' default prefixes don't come into play here.
+		ns := dbNamespace{prefix: e.Prefix}
+		if c.DynamoDB.Enabled {
+			ns.tableName = e.TableName
+			if ns.tableName == "" {
+				ns.tableName = c.DynamoDB.TableName
+			}
+		}
+		if owner, ok := owners[ns]; ok {
+			result.AddError(nil, errEnvsShareDBNamespace(owner, name, ns, c.DynamoDB.Enabled))
+			continue
+		}
+		owners[ns] = name
 	}
 }
 
