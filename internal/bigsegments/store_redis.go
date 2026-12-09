@@ -207,6 +207,40 @@ func (r *redisBigSegmentStore) GetSynchronizedOn() (ldtime.UnixMillisecondTime, 
 	return ldtime.UnixMillisecondTime(milliseconds), nil //nolint: gosec
 }
 
+func (r *redisBigSegmentStore) clearCursor(expected string) (bool, error) {
+	ctx := context.Background()
+
+	cleared := false
+
+	// Watch the lock key, as applyPatch does, so the delete is discarded if a patch lands after
+	// the cursor is read, and a patch in progress is discarded if the delete lands first.
+	err := r.client.Watch(ctx, func(tx *redis.Tx) error {
+		cursor, err := tx.Get(ctx, redisCursorKey(r.prefix)).Result()
+		if err == redis.Nil || (err == nil && cursor != expected) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			pipe.Set(ctx, redisLockKey(r.prefix), "", 0)
+			pipe.Del(ctx, redisCursorKey(r.prefix))
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		cleared = true
+		return nil
+	}, redisLockKey(r.prefix))
+	if err == redis.TxFailedErr {
+		return false, nil
+	}
+
+	return cleared, err
+}
+
 func (r *redisBigSegmentStore) Close() error {
 	return r.client.Close()
 }
