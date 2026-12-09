@@ -198,19 +198,27 @@ func TestRelayEndToEndSuccess(t *testing.T) {
 }
 
 func TestRelayEndToEndPermanentFailure(t *testing.T) {
+	// LaunchDarkly rejects the key. The SDK backs its synchronizers off rather than giving up, so the
+	// environment waits for the init timeout and then behaves as it does after any timeout with no
+	// data.
 	streamHandler := httphelpers.HandlerWithStatus(401)
 	testEnv := st.EnvWithAllCredentials
 
-	config := c.Config{Environment: st.MakeEnvConfigs(testEnv)}
+	config := c.Config{
+		Main: c.MainConfig{
+			InitTimeout: configtypes.NewOptDuration(500 * time.Millisecond),
+		},
+		Environment: st.MakeEnvConfigs(testEnv),
+	}
 	behavior := relayTestBehavior{skipWaitForEnvironments: true}
 	relayEndToEndTest(t, config, behavior, streamHandler, func(p relayEndToEndTestParams) {
-		p.waitForLogMessage(slog.LevelError, "error initializing LaunchDarkly client", "initialization failure")
-		p.expectStreamError(testEnv, basictypes.ServerSideStream, 401)
-		p.expectStreamError(testEnv, basictypes.ServerSideFlagsOnlyStream, 401)
-		p.expectStreamError(testEnv, basictypes.MobilePingStream, 401)
-		p.expectStreamError(testEnv, basictypes.JSClientPingStream, 404)
-		p.expectEvalError(testEnv, basictypes.MobileSDK, 401)
-		p.expectEvalError(testEnv, basictypes.JSClientSDK, 404)
+		p.waitForLogMessage(slog.LevelError, "error initializing LaunchDarkly client", "initialization timeout")
+		p.expectStreamWithNoEvent(testEnv, basictypes.ServerSideStream)
+		p.expectStreamWithNoEvent(testEnv, basictypes.ServerSideFlagsOnlyStream)
+		p.expectStreamWithNoEvent(testEnv, basictypes.MobilePingStream)
+		p.expectStreamWithNoEvent(testEnv, basictypes.JSClientPingStream)
+		p.expectEvalError(testEnv, basictypes.MobileSDK, 503)
+		p.expectEvalError(testEnv, basictypes.JSClientSDK, 503)
 	})
 }
 
