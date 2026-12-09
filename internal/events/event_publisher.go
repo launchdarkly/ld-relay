@@ -374,7 +374,7 @@ func (p *HTTPEventPublisher) flush() {
 			}
 			result := ldevents.SendEventDataWithRetry(sendConfig, ldevents.AnalyticsEventDataKind, p.uriPath, payload, count)
 			p.wg.Done()
-			if result.MustShutDown {
+			if result.IsUnexpectedFailure() {
 				p.disableQueue <- struct{}{}
 			}
 		}()
