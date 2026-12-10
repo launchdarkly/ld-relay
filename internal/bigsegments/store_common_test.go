@@ -226,6 +226,26 @@ func testGenericAll(
 		})
 	})
 
+	t.Run("patchFollowingVersionRejectedWithoutCursor", func(t *testing.T) {
+		withBigSegmentStore(t, func(store BigSegmentStore, operations bigSegmentOperations) {
+			patch := newPatchBuilder("segment.g1", "4b748182441b808549a03c19", "652ec9b74997e612346d9482").
+				addIncludes("included1").build()
+
+			// Apply a patch that follows a version to a store with no cursor.
+			success, err := store.applyPatch(patch)
+
+			// It is rejected, so neither the cursor nor membership changes.
+			require.NoError(t, err)
+			assert.False(t, success)
+			cursor, err := store.getCursor()
+			require.NoError(t, err)
+			assert.Equal(t, "", cursor)
+			included, err := operations.isUserIncluded(patch.SegmentID, "included1")
+			require.NoError(t, err)
+			assert.False(t, included)
+		})
+	})
+
 	t.Run("patchLarge", func(t *testing.T) {
 		withBigSegmentStore(t, func(store BigSegmentStore, operations bigSegmentOperations) {
 			userCount := 50

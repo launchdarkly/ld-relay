@@ -115,8 +115,14 @@ func (r *redisBigSegmentStore) applyPatch(patch bigSegmentPatch) (bool, error) {
 			return err
 		}
 
+		// With no stored cursor, only the start of a full synchronization applies. A patch that
+		// follows some other version would skip the full synchronization that clearCursor asked
+		// for. This matches the DynamoDB store's condition.
+		if err == redis.Nil && patch.PreviousVersion != "" {
+			return nil
+		}
 		if err == nil && cursor != patch.PreviousVersion {
-			return err
+			return nil
 		}
 
 		result, err := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
