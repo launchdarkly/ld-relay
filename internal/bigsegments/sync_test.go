@@ -29,13 +29,16 @@ type bigSegmentStoreMock struct {
 	lock       sync.Mutex
 	patchCh    chan bigSegmentPatch
 	syncTimeCh chan ldtime.UnixMillisecondTime
+	// rejectAll makes applyPatch refuse every patch, the way a store that fails to write does.
+	rejectAll        bool
+	clearCursorCount int
 }
 
 func (s *bigSegmentStoreMock) applyPatch(patch bigSegmentPatch) (bool, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	if s.cursor != patch.PreviousVersion {
+	if s.rejectAll || s.cursor != patch.PreviousVersion {
 		return false, nil
 	}
 	s.cursor = patch.Version
@@ -60,6 +63,32 @@ func (s *bigSegmentStoreMock) setSynchronizedOn(synchronizedOn ldtime.UnixMillis
 
 func (s *bigSegmentStoreMock) GetSynchronizedOn() (ldtime.UnixMillisecondTime, error) {
 	return 0, nil
+}
+
+func (s *bigSegmentStoreMock) clearCursor(expected string) (bool, error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	if s.cursor != expected {
+		return false, nil
+	}
+	s.cursor = ""
+	s.clearCursorCount++
+	return true, nil
+}
+
+func (s *bigSegmentStoreMock) setCursor(cursor string) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	s.cursor = cursor
+}
+
+func (s *bigSegmentStoreMock) getClearCursorCount() int {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	return s.clearCursorCount
 }
 
 func (s *bigSegmentStoreMock) Close() error {
@@ -861,4 +890,235 @@ func TestSyncStaysOnNormalDelaysAfterCertificateFailure(t *testing.T) {
 		"a certificate failure is a transport failure, so it must stay on the normal delays")
 	assert.False(t, hasLogMessage(mockLog, ldlog.Error, "Synchronization failed"),
 		"a transport failure logs at warn, not error")
+}
+
+// pollRecorder answers each poll from a function of its "after" parameter and records the
+// requests in order. Unlike httphelpers.RecordingHandler it never blocks, so a synchronizer
+// that polls in a tight loop fails the test's assertions instead of hanging the server.
+type pollRecorder struct {
+	lock    sync.Mutex
+	afters  []string
+	respond func(after string, w http.ResponseWriter)
+	polled  chan struct{}
+}
+
+func newPollRecorder(respond func(after string, w http.ResponseWriter)) *pollRecorder {
+	return &pollRecorder{respond: respond, polled: make(chan struct{}, 1)}
+}
+
+func (p *pollRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	after := r.URL.Query().Get("after")
+	p.lock.Lock()
+	p.afters = append(p.afters, after)
+	p.lock.Unlock()
+	select {
+	case p.polled <- struct{}{}:
+	default:
+	}
+	p.respond(after, w)
+}
+
+func (p *pollRecorder) requests() []string {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	return append([]string(nil), p.afters...)
+}
+
+// waitFor waits until cond holds for the recorded requests, or fails the test.
+func (p *pollRecorder) waitFor(t *testing.T, cond func(afters []string) bool) []string {
+	t.Helper()
+	deadline := time.After(time.Second)
+	for {
+		if afters := p.requests(); cond(afters) {
+			return afters
+		}
+		select {
+		case <-p.polled:
+		case <-deadline:
+			require.FailNow(t, "timed out waiting for polls", "polls so far: %q", p.requests())
+		}
+	}
+}
+
+func writePatches(w http.ResponseWriter, patches ...bigSegmentPatch) {
+	if patches == nil {
+		patches = []bigSegmentPatch{}
+	}
+	httphelpers.HandlerWithJSONResponse(patches, nil).ServeHTTP(w, nil)
+}
+
+// startStuckCursorSync starts a synchronizer whose store holds staleCursor, against a poll
+// server built from respond. The stream server stays open without sending anything.
+func startStuckCursorSync(
+	t *testing.T,
+	mockLog *ldlogtest.MockLog,
+	storeMock *bigSegmentStoreMock,
+	respond func(after string, w http.ResponseWriter),
+) *pollRecorder {
+	t.Helper()
+	recorder := newPollRecorder(respond)
+	pollServer := httptest.NewServer(recorder)
+	t.Cleanup(pollServer.Close)
+	sseHandler, closer := httphelpers.SSEHandler(nil)
+	streamServer := httptest.NewServer(sseHandler)
+	t.Cleanup(streamServer.Close)
+	t.Cleanup(func() { _ = closer.Close() })
+
+	segmentSync := newDefaultBigSegmentSynchronizer(sharedtest.MakeBasicHTTPConfig(), storeMock,
+		pollServer.URL, streamServer.URL, config.EnvironmentID("env-xyz"), testSDKKey, mockLog.Loggers, "")
+	segmentSync.retryStrategy = fastRetryStrategy(zeroJitter())
+	t.Cleanup(segmentSync.Close)
+	drainUpdates(segmentSync.SegmentUpdatesCh())
+	segmentSync.Start()
+	return recorder
+}
+
+// countWarnings returns how many warnings contain substr.
+func countWarnings(mockLog *ldlogtest.MockLog, substr string) int {
+	n := 0
+	for _, line := range mockLog.GetOutput(ldlog.Warn) {
+		if strings.Contains(line, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestSyncClearsCursorWhenPollDoesNotFollowIt(t *testing.T) {
+	// A store can hold a cursor the service no longer has history for. Polling it returns
+	// patches that do not follow the cursor, so nothing applies and the cursor never moves.
+	// The synchronizer must clear the cursor and synchronize from scratch instead of polling
+	// the same cursor again.
+	mockLog := ldlogtest.NewMockLog()
+	mockLog.Loggers.SetMinLevel(ldlog.Debug)
+	defer mockLog.DumpIfTestFailed(t)
+
+	fullSyncPatch := newPatchBuilder("segment.g1", "1", "").addIncludes("included1").build()
+	storeMock := newBigSegmentStoreMock()
+	storeMock.setCursor("stale")
+
+	// Polling with the stale cursor returns history from somewhere else.
+	recorder := startStuckCursorSync(t, mockLog, storeMock, func(after string, w http.ResponseWriter) {
+		switch after {
+		case "stale":
+			writePatches(w, newPatchBuilder("segment.g1", "9", "unrelated").build())
+		case "":
+			writePatches(w, fullSyncPatch)
+		default:
+			writePatches(w)
+		}
+	})
+
+	// The stale cursor is polled once, then the synchronizer starts over without a cursor.
+	afters := recorder.waitFor(t, func(afters []string) bool { return len(afters) >= 3 })
+	assert.Equal(t, []string{"stale", "", fullSyncPatch.Version}, afters[:3])
+	assert.Equal(t, 1, storeMock.getClearCursorCount())
+	requirePatch(t, storeMock, fullSyncPatch)
+	assert.Empty(t, retryDelays(t, mockLog))
+}
+
+func TestSyncClearsCursorWhenRevisionHistoryIsGone(t *testing.T) {
+	// A 410 for the stored cursor means the service will never serve its history, so the
+	// synchronizer clears the cursor and synchronizes from scratch without waiting.
+	mockLog := ldlogtest.NewMockLog()
+	mockLog.Loggers.SetMinLevel(ldlog.Debug)
+	defer mockLog.DumpIfTestFailed(t)
+
+	fullSyncPatch := newPatchBuilder("segment.g1", "1", "").addIncludes("included1").build()
+	storeMock := newBigSegmentStoreMock()
+	storeMock.setCursor("expired")
+
+	// Polling with the expired cursor returns 410.
+	recorder := startStuckCursorSync(t, mockLog, storeMock, func(after string, w http.ResponseWriter) {
+		switch after {
+		case "expired":
+			w.WriteHeader(http.StatusGone)
+		case "":
+			writePatches(w, fullSyncPatch)
+		default:
+			writePatches(w)
+		}
+	})
+
+	// The next poll after the 410 has no cursor, and the full synchronization applies.
+	afters := recorder.waitFor(t, func(afters []string) bool { return len(afters) >= 3 })
+	assert.Equal(t, []string{"expired", "", fullSyncPatch.Version}, afters[:3])
+	assert.Equal(t, 1, storeMock.getClearCursorCount())
+	requirePatch(t, storeMock, fullSyncPatch)
+	assert.Empty(t, retryDelays(t, mockLog))
+}
+
+func TestSyncBacksOffWithoutClearingCursorWhenStoreRejectsFollowingPatch(t *testing.T) {
+	// When the response does follow the cursor but the store still refuses the patch, the
+	// problem is the store, not the cursor. Clearing the cursor would not help, so the synchronizer only
+	// backs off.
+	mockLog := ldlogtest.NewMockLog()
+	mockLog.Loggers.SetMinLevel(ldlog.Debug)
+	defer mockLog.DumpIfTestFailed(t)
+
+	storeMock := newBigSegmentStoreMock()
+	storeMock.setCursor("current")
+	storeMock.rejectAll = true
+
+	// Every poll returns a patch that follows the cursor.
+	recorder := startStuckCursorSync(t, mockLog, storeMock, func(after string, w http.ResponseWriter) {
+		writePatches(w, newPatchBuilder("segment.g1", "next", after).build())
+	})
+
+	// Each poll is followed by a retry delay, and the cursor is never cleared.
+	afters := recorder.waitFor(t, func(afters []string) bool { return len(afters) >= 3 })
+	for _, after := range afters {
+		assert.Equal(t, "current", after)
+	}
+	assert.GreaterOrEqual(t, len(retryDelays(t, mockLog)), 2)
+	assert.Zero(t, storeMock.getClearCursorCount())
+}
+
+func TestSyncPollsAgainWhenAnotherWriterAdvancesCursor(t *testing.T) {
+	// Relay instances can share a store. If another instance advances the cursor while a
+	// poll is in flight, the response no longer follows it, but that is progress: the
+	// synchronizer polls again from the new cursor without waiting and without clearing the cursor.
+	mockLog := ldlogtest.NewMockLog()
+	mockLog.Loggers.SetMinLevel(ldlog.Debug)
+	defer mockLog.DumpIfTestFailed(t)
+
+	storeMock := newBigSegmentStoreMock()
+	storeMock.setCursor("1")
+
+	// While serving the poll for cursor 1, another writer moves the store to cursor 2.
+	recorder := startStuckCursorSync(t, mockLog, storeMock, func(after string, w http.ResponseWriter) {
+		if after == "1" {
+			storeMock.setCursor("2")
+			writePatches(w, newPatchBuilder("segment.g1", "2", "1").build())
+			return
+		}
+		writePatches(w)
+	})
+
+	// The next poll uses the advanced cursor, and the synchronizer reaches the stream.
+	afters := recorder.waitFor(t, func(afters []string) bool { return len(afters) >= 3 })
+	assert.Equal(t, []string{"1", "2", "2"}, afters[:3])
+	helpers.RequireValue(t, storeMock.syncTimeCh, time.Second, "expected the store to be marked synchronized")
+	assert.Empty(t, retryDelays(t, mockLog))
+	assert.Zero(t, storeMock.getClearCursorCount())
+}
+
+func TestSyncDoesNotClearMissingCursor(t *testing.T) {
+	// With no stored cursor there is nothing to clear, so a response that does
+	// not follow the empty cursor is only a failure to back off from.
+	mockLog := ldlogtest.NewMockLog()
+	mockLog.Loggers.SetMinLevel(ldlog.Debug)
+	defer mockLog.DumpIfTestFailed(t)
+
+	storeMock := newBigSegmentStoreMock()
+
+	// Every poll returns a patch that follows some other cursor.
+	recorder := startStuckCursorSync(t, mockLog, storeMock, func(after string, w http.ResponseWriter) {
+		writePatches(w, newPatchBuilder("segment.g1", "9", "unrelated").build())
+	})
+
+	// Three polls, each followed by a retry delay, and nothing cleared.
+	recorder.waitFor(t, func(afters []string) bool { return len(afters) >= 3 })
+	assert.GreaterOrEqual(t, len(retryDelays(t, mockLog)), 2)
+	assert.Zero(t, storeMock.getClearCursorCount())
 }

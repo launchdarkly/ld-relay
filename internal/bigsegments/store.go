@@ -30,6 +30,12 @@ type BigSegmentStore interface {
 	// The synchronization time may not exist in the store. Use `IsDefined()` to
 	// check the result.
 	GetSynchronizedOn() (ldtime.UnixMillisecondTime, error)
+	// clearCursor removes the synchronization cursor if it still equals expected, and leaves
+	// membership and the synchronization time in place. It reports whether it removed the
+	// cursor; false with a nil error means another writer changed the cursor first. The
+	// synchronizer calls it when the stored cursor can no longer be advanced, so the next poll
+	// starts a full synchronization that is applied on top of the existing membership.
+	clearCursor(expected string) (bool, error)
 }
 
 // BigSegmentStoreFactory creates an implementation of BigSegmentStore, if the configuration
@@ -82,3 +88,5 @@ func (s *nullBigSegmentStore) setSynchronizedOn(synchronizedOn ldtime.UnixMillis
 func (s *nullBigSegmentStore) GetSynchronizedOn() (ldtime.UnixMillisecondTime, error) {
 	return 0, nil
 }
+
+func (s *nullBigSegmentStore) clearCursor(string) (bool, error) { return false, nil }

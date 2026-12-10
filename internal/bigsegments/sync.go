@@ -127,6 +127,8 @@ type applyPatchesResult struct {
 	totalPatchesCount   int
 	patchesAppliedCount int
 	segmentsUpdated     segmentChangesSummary
+	// rejectedPreviousVersion is the PreviousVersion of the patch the store refused, if any.
+	rejectedPreviousVersion string
 }
 
 // DefaultBigSegmentSynchronizerFactory creates the default implementation of BigSegmentSynchronizer.
@@ -181,6 +183,22 @@ type httpStatusError struct {
 
 func (m httpStatusError) Error() string {
 	return fmt.Sprintf("HTTP error %d", m.statusCode)
+}
+
+// errStoreRejectedPatch means the store refused a patch that follows its cursor, so the
+// problem is in the store rather than in the poll response.
+var errStoreRejectedPatch = errors.New("big segment store did not apply a patch that follows its cursor")
+
+// brokenChainError means a poll returned patches, but the first one does not follow the
+// stored cursor, so none could be applied.
+type brokenChainError struct {
+	cursor          string
+	previousVersion string
+}
+
+func (e *brokenChainError) Error() string {
+	return fmt.Sprintf("poll response does not follow stored cursor %q (first patch follows %q)",
+		e.cursor, e.previousVersion)
 }
 
 func (s *defaultBigSegmentSynchronizer) Start() {
@@ -377,6 +395,13 @@ func (s *defaultBigSegmentSynchronizer) poll() (bool, segmentChangesSummary, err
 	}
 	defer response.Body.Close() //nolint:errcheck
 
+	if response.StatusCode == http.StatusGone && cursor != "" {
+		// The service no longer has the revision history that follows the stored cursor, so the
+		// cursor can never advance. Start over; the next poll is a full synchronization.
+		return false, segmentChangesSummary{}, s.discardCursor(cursor,
+			fmt.Sprintf("Revision history after stored cursor %q is no longer available (HTTP 410)", cursor))
+	}
+
 	if response.StatusCode != 200 {
 		return false, segmentChangesSummary{}, &httpStatusError{response.StatusCode}
 	}
@@ -387,8 +412,62 @@ func (s *defaultBigSegmentSynchronizer) poll() (bool, segmentChangesSummary, err
 	}
 
 	applyPatchResult, err := s.applyPatches(responseBody)
+	if err == nil && applyPatchResult.totalPatchesCount > 0 && applyPatchResult.patchesAppliedCount == 0 {
+		// Polling again at once would send the same cursor and get the same response, so this
+		// poll must not count as progress.
+		return false, applyPatchResult.segmentsUpdated,
+			s.handleNoProgress(cursor, applyPatchResult.rejectedPreviousVersion)
+	}
 
 	return applyPatchResult.totalPatchesCount == 0, applyPatchResult.segmentsUpdated, err
+}
+
+// handleNoProgress decides what to do after a poll returned patches but the store applied none
+// of them. A nil result means the caller can poll again at once; an error goes through the
+// retry strategy like any other synchronization failure.
+func (s *defaultBigSegmentSynchronizer) handleNoProgress(sentCursor, rejectedPreviousVersion string) error {
+	currentCursor, err := s.store.getCursor()
+	if err != nil {
+		return err
+	}
+	if currentCursor != sentCursor {
+		// Another Relay instance sharing this store advanced the cursor after this poll read it.
+		// Polling again from the new cursor is progress.
+		s.loggers.Debugf("Stored cursor moved from %q to %q during the poll; polling again", sentCursor, currentCursor)
+		return nil
+	}
+	if rejectedPreviousVersion == sentCursor {
+		return errStoreRejectedPatch
+	}
+
+	chainErr := &brokenChainError{cursor: sentCursor, previousVersion: rejectedPreviousVersion}
+	if sentCursor == "" {
+		// There is no cursor to discard, so clearing it would change nothing.
+		return chainErr
+	}
+	// The service does not serve history that follows this cursor, typically because the store
+	// kept a cursor older than the service's revision history. Clearing it costs one full
+	// synchronization and removes no membership, so one such response is enough.
+	return s.discardCursor(sentCursor, chainErr.Error())
+}
+
+// discardCursor clears the stored cursor, if it still equals cursor, so the next poll starts a
+// full synchronization. The existing membership stays in place, and the full synchronization is
+// applied on top of it, so evaluations keep their current data meanwhile. Users removed from a
+// segment while the cursor was stuck stay in it until the store is cleared by hand.
+func (s *defaultBigSegmentSynchronizer) discardCursor(cursor, reason string) error {
+	cleared, err := s.store.clearCursor(cursor)
+	if err != nil {
+		return fmt.Errorf("clearing big segment cursor: %w", err)
+	}
+	if !cleared {
+		// Another Relay instance sharing this store changed the cursor first. Polling again
+		// from whatever it stored is progress, and its cursor is not ours to discard.
+		s.loggers.Debugf("Stored cursor changed from %q before it could be cleared; polling again", cursor)
+		return nil
+	}
+	s.loggers.Warnf("%s; cleared the stored cursor and synchronizing from scratch", reason)
+	return nil
 }
 
 func (s *defaultBigSegmentSynchronizer) connectStream() (*es.Stream, error) {
@@ -481,6 +560,7 @@ func (s *defaultBigSegmentSynchronizer) applyPatches(jsonData []byte) (applyPatc
 			return ret, err
 		}
 		if !success {
+			ret.rejectedPreviousVersion = patch.PreviousVersion
 			s.loggers.Warnf("Received a patch to previous version %q which was not the latest known version; skipping", patch.PreviousVersion)
 			break
 		}
