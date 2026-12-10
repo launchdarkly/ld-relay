@@ -1118,7 +1118,8 @@ func (c *envContextImpl) setBigSegmentsExist() {
 	// A client can still deliver data after Close, so check c.closed and start in one critical
 	// section: a start either comes before Close, which then stops it, or does not happen. Holding
 	// c.mu also keeps a start from reaching a synchronizer that a concurrent re-anchor has already
-	// retired. Start and SetPollingActive only launch goroutines, so holding c.mu is safe here.
+	// retired. Start and SetPollingActive launch goroutines and wait on nothing that takes c.mu, so
+	// holding c.mu is safe here.
 	if c.closed || c.bigSegmentsExist {
 		return
 	}

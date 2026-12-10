@@ -737,9 +737,9 @@ func TestReceivingBigSegmentsUpdateCausesClientSideInvalidationEvent(t *testing.
 
 func TestBigSegmentDataReceivedAfterCloseDoesNotStartBigSegmentPolling(t *testing.T) {
 	// A client's data system can deliver data after the environment has closed. For example, Close can
-	// run while the client build is in flight, and the build delivers data before it returns. Close has
-	// already closed the synchronizer and the SDK's big segment wrapper, so a big segment in that data
-	// must not start them again: nothing would stop them.
+	// run while the client build is in flight, and the build delivers data before it returns. A big
+	// segment in that data must not start the SDK's big segment polling. The SDK's wrapper does not
+	// record that it has closed, so nothing would stop the poll goroutine.
 	envConfig := st.EnvMain.Config
 	allConfig := config.Config{}
 
@@ -752,6 +752,7 @@ func TestBigSegmentDataReceivedAfterCloseDoesNotStartBigSegmentPolling(t *testin
 	// Unbuffered, so that a send returns only once the environment has finished with the previous
 	// change set.
 	changeSetCh := make(chan subsystems.ChangeSet)
+	defer close(changeSetCh)
 	readyCh := make(chan EnvContext, 1)
 	env, err := NewEnvContext(EnvContextImplParams{
 		Identifiers:                   EnvIdentifiers{ConfiguredName: st.EnvMain.Name},

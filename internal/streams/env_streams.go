@@ -42,7 +42,6 @@ type EnvStreams struct {
 	streamProviders []StreamProvider
 	storeQueries    EnvStoreQueries
 	activeStreams   []streamInfo
-	closed          bool
 	logger          *slog.Logger
 	lock            sync.RWMutex
 	closeCh         chan struct{}
@@ -98,39 +97,23 @@ func NewEnvStreams(
 }
 
 // AddCredential adds an environment keyed off the credential,
-// and creates a corresponding EnvStreamProvider. After Close, it does nothing.
+// and creates a corresponding EnvStreamProvider.
 func (es *EnvStreams) AddCredential(credential credential.SDKCredential) {
 	if credential == nil {
-		return
-	}
-	es.lock.RLock()
-	closed := es.closed
-	es.lock.RUnlock()
-	if closed {
 		return
 	}
 	scopedCred := credential
 	for _, sp := range es.streamProviders {
 		if esp := sp.RegisterV1(scopedCred, es.storeQueries, es.logger); esp != nil {
-			es.addStream(streamInfo{scopedCred, esp})
+			es.lock.Lock()
+			es.activeStreams = append(es.activeStreams, streamInfo{scopedCred, esp})
+			es.lock.Unlock()
 		}
 		if esp := sp.RegisterV2(scopedCred, es.storeQueries, es.logger); esp != nil {
-			es.addStream(streamInfo{scopedCred, esp})
+			es.lock.Lock()
+			es.activeStreams = append(es.activeStreams, streamInfo{scopedCred, esp})
+			es.lock.Unlock()
 		}
-	}
-}
-
-// addStream records a stream that AddCredential registered. If Close ran after AddCredential
-// checked for it, Close did not see the stream, so addStream closes it instead.
-func (es *EnvStreams) addStream(s streamInfo) {
-	es.lock.Lock()
-	closed := es.closed
-	if !closed {
-		es.activeStreams = append(es.activeStreams, s)
-	}
-	es.lock.Unlock()
-	if closed {
-		s.envStreamProvider.Close()
 	}
 }
 
@@ -174,15 +157,13 @@ func (es *EnvStreams) InvalidateClientSideState() {
 //
 // The streams are also forgotten, so updates that arrive after Close go to no stream. An update
 // can still arrive: a data system that the environment has not stopped yet can deliver one. A
-// closed stream provider would still publish it to its eventsource server, and when that server
-// has closed too, the publish blocks forever.
+// closed stream provider would still publish it to its eventsource server. Environments share
+// that server, so the update would reach an environment that has since registered the same
+// credential. When the server has closed too, the publish blocks forever. Close does not wait for
+// a publish that is in progress, so an Apply that took the list of streams before Close can still
+// reach a closed stream.
 func (es *EnvStreams) Close() error {
 	es.lock.Lock()
-	if es.closed {
-		es.lock.Unlock()
-		return nil
-	}
-	es.closed = true
 	streams := es.activeStreams
 	es.activeStreams = nil
 	es.lock.Unlock()
