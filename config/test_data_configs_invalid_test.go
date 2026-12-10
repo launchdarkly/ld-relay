@@ -36,11 +36,15 @@ func makeInvalidConfigs() []testDataInvalidConfig {
 		makeInvalidConfigRedisInvalidDockerPort(),
 		makeInvalidConfigRedisConflictingParams(),
 		makeInvalidConfigRedisNoPrefix(),
+		makeInvalidConfigRedisDuplicatePrefix(),
 		makeInvalidConfigRedisAutoConfNoPrefix(),
 		makeInvalidConfigConsulNoPrefix(),
+		makeInvalidConfigConsulDuplicatePrefix(),
 		makeInvalidConfigConsulAutoConfNoPrefix(),
 		makeInvalidConfigConsulTokenAndTokenFile(),
 		makeInvalidConfigDynamoDBNoPrefixOrTableName(),
+		makeInvalidConfigDynamoDBDuplicatePrefixInGlobalTable(),
+		makeInvalidConfigDynamoDBDuplicateTableNameWithoutPrefix(),
 		makeInvalidConfigDynamoDBAutoConfNoPrefixOrTableName(),
 		makeInvalidConfigMultipleDatabases(),
 		makeInvalidConfigMaxClientRequestBodySize("0B"),
@@ -358,6 +362,32 @@ URL = redis://localhost:6379
 	return c
 }
 
+func makeInvalidConfigRedisDuplicatePrefix() testDataInvalidConfig {
+	c := testDataInvalidConfig{name: "Redis - multiple environments, same prefix"}
+	c.envVarsError = errEnvsShareDBNamespace("env1", "env2", dbNamespace{prefix: "shared"}, false).Error()
+	c.envVars = map[string]string{
+		"LD_ENV_env1":    "key1",
+		"LD_PREFIX_env1": "shared",
+		"LD_ENV_env2":    "key2",
+		"LD_PREFIX_env2": "shared",
+		"USE_REDIS":      "1",
+		"REDIS_URL":      "redis://localhost:6379",
+	}
+	c.fileContent = `
+[Environment "env1"]
+SdkKey = key1
+Prefix = shared
+
+[Environment "env2"]
+SdkKey = key2
+Prefix = shared
+
+[Redis]
+URL = redis://localhost:6379
+`
+	return c
+}
+
 func makeInvalidConfigRedisAutoConfNoPrefix() testDataInvalidConfig {
 	c := testDataInvalidConfig{name: "Redis - auto-configuration, prefix not defined"}
 	c.envVarsError = errAutoConfWithoutDBDisambig.Error()
@@ -392,6 +422,31 @@ Prefix = prefix1
 
 [Environment "env2"]
 SdkKey = key2
+
+[Consul]
+Host = localhost
+`
+	return c
+}
+
+func makeInvalidConfigConsulDuplicatePrefix() testDataInvalidConfig {
+	c := testDataInvalidConfig{name: "Consul - multiple environments, same prefix"}
+	c.envVarsError = errEnvsShareDBNamespace("env1", "env2", dbNamespace{prefix: "shared"}, false).Error()
+	c.envVars = map[string]string{
+		"LD_ENV_env1":    "key1",
+		"LD_PREFIX_env1": "shared",
+		"LD_ENV_env2":    "key2",
+		"LD_PREFIX_env2": "shared",
+		"USE_CONSUL":     "1",
+	}
+	c.fileContent = `
+[Environment "env1"]
+SdkKey = key1
+Prefix = shared
+
+[Environment "env2"]
+SdkKey = key2
+Prefix = shared
 
 [Consul]
 Host = localhost
@@ -449,6 +504,63 @@ Prefix = prefix1
 
 [Environment "env2"]
 SdkKey = key2
+
+[DynamoDB]
+Enabled = true
+`
+	return c
+}
+
+// An environment's TableName that matches the global table resolves to the same table as an environment
+// that relies on the global table, so the two collide if their prefixes match.
+func makeInvalidConfigDynamoDBDuplicatePrefixInGlobalTable() testDataInvalidConfig {
+	c := testDataInvalidConfig{name: "DynamoDB - multiple environments, same prefix in the same table"}
+	c.envVarsError = errEnvsShareDBNamespace("env1", "env2",
+		dbNamespace{tableName: "global-table", prefix: "shared"}, true).Error()
+	c.envVars = map[string]string{
+		"LD_ENV_env1":        "key1",
+		"LD_PREFIX_env1":     "shared",
+		"LD_TABLE_NAME_env1": "global-table",
+		"LD_ENV_env2":        "key2",
+		"LD_PREFIX_env2":     "shared",
+		"USE_DYNAMODB":       "1",
+		"DYNAMODB_TABLE":     "global-table",
+	}
+	c.fileContent = `
+[Environment "env1"]
+SdkKey = key1
+Prefix = shared
+TableName = global-table
+
+[Environment "env2"]
+SdkKey = key2
+Prefix = shared
+
+[DynamoDB]
+Enabled = true
+TableName = global-table
+`
+	return c
+}
+
+func makeInvalidConfigDynamoDBDuplicateTableNameWithoutPrefix() testDataInvalidConfig {
+	c := testDataInvalidConfig{name: "DynamoDB - multiple environments, same table name and no prefix"}
+	c.envVarsError = errEnvsShareDBNamespace("env1", "env2", dbNamespace{tableName: "table1"}, true).Error()
+	c.envVars = map[string]string{
+		"LD_ENV_env1":        "key1",
+		"LD_TABLE_NAME_env1": "table1",
+		"LD_ENV_env2":        "key2",
+		"LD_TABLE_NAME_env2": "table1",
+		"USE_DYNAMODB":       "1",
+	}
+	c.fileContent = `
+[Environment "env1"]
+SdkKey = key1
+TableName = table1
+
+[Environment "env2"]
+SdkKey = key2
+TableName = table1
 
 [DynamoDB]
 Enabled = true

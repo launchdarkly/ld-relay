@@ -94,6 +94,7 @@ func makeValidConfigs() []testDataValidConfig {
 		makeValidConfigDynamoDBMinimal(),
 		makeValidConfigDynamoDBAll(),
 		makeValidConfigDynamoDBMultiEnvsWithTable(),
+		makeValidConfigDynamoDBMultiEnvsSamePrefixDifferentTables(),
 		makeValidConfigDynamoDBOneEnvNoPrefixOrTable(),
 		makeValidConfigDatadogMinimal(),
 		makeValidConfigDatadogAll(),
@@ -736,6 +737,44 @@ TableName = table2
 
 [DynamoDB]
 Enabled = true
+`
+	return c
+}
+
+func makeValidConfigDynamoDBMultiEnvsSamePrefixDifferentTables() testDataValidConfig {
+	c := testDataValidConfig{name: "DynamoDB - multiple envs, same prefix in different tables"}
+	c.makeConfig = func(c *Config) {
+		c.DynamoDB = DynamoDBConfig{
+			Enabled:   true,
+			TableName: "global-table",
+		}
+		c.Environment = map[string]*EnvConfig{
+			"env1": {SDKKey: SDKKey("key1"), Prefix: "shared", TableName: "table1"},
+			"env2": {SDKKey: SDKKey("key2"), Prefix: "shared"},
+		}
+	}
+	c.envVars = map[string]string{
+		"LD_ENV_env1":        "key1",
+		"LD_PREFIX_env1":     "shared",
+		"LD_TABLE_NAME_env1": "table1",
+		"LD_ENV_env2":        "key2",
+		"LD_PREFIX_env2":     "shared",
+		"USE_DYNAMODB":       "1",
+		"DYNAMODB_TABLE":     "global-table",
+	}
+	c.fileContent = `
+[Environment "env1"]
+SdkKey = key1
+Prefix = shared
+TableName = table1
+
+[Environment "env2"]
+SdkKey = key2
+Prefix = shared
+
+[DynamoDB]
+Enabled = true
+TableName = global-table
 `
 	return c
 }
