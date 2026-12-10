@@ -26,6 +26,8 @@ type replicaStore struct {
 	items   map[string]map[string][]byte
 	inited  bool
 	writes  int
+	// initChecks counts the calls to IsInitialized.
+	initChecks int
 	readErr error
 	closed  bool
 	// getStarted, if not nil, is closed when the first Get starts. That Get then waits for getRelease.
@@ -119,7 +121,14 @@ func (f *replicaStore) GetAll(kind ldstoretypes.DataKind) ([]ldstoretypes.KeyedS
 func (f *replicaStore) IsInitialized() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.initChecks++
 	return f.inited
+}
+
+func (f *replicaStore) initCheckCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.initChecks
 }
 
 // IsStoreAvailable writes, like the Redis store in atomic mode.
@@ -237,6 +246,34 @@ func TestReadOnlyStoreIsNotInitializedWhenStoreIsEmpty(t *testing.T) {
 
 	require.NoError(t, store.Init(flagData(map[string]int{"a": 1})))
 	assert.True(t, store.IsInitialized())
+}
+
+func TestReadOnlyStoreSeesDatabaseThatGetsDataAfterFirstCheck(t *testing.T) {
+	// The database stores treat a failed check as false. So an empty replica and a replica that
+	// is not available at the first check give the same result.
+	inner := newReplicaStore()
+	store := makeReadOnlyStore(t, inner)
+	core := store.(*readOnlyDataStore).core
+	now := time.Now()
+	core.now = func() time.Time { return now }
+
+	assert.False(t, store.IsInitialized())
+	assert.Equal(t, 1, inner.initCheckCount())
+
+	inner.put(ldstoreimpl.Features(), "a", 3)
+	// During the interval, the store does not read the database again.
+	now = now.Add(readOnlyInitCheckInterval - time.Millisecond)
+	assert.False(t, store.IsInitialized())
+	assert.Equal(t, 1, inner.initCheckCount())
+
+	now = now.Add(time.Millisecond)
+	assert.True(t, store.IsInitialized())
+	assert.Equal(t, 2, inner.initCheckCount())
+
+	// The store keeps a true result, and does not read the database again.
+	now = now.Add(readOnlyInitCheckInterval)
+	assert.True(t, store.IsInitialized())
+	assert.Equal(t, 2, inner.initCheckCount())
 }
 
 func TestReadOnlyStoreReturnsReadErrorsBeforeDataFromLaunchDarkly(t *testing.T) {

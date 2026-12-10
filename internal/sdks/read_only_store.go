@@ -2,6 +2,7 @@ package sdks
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
@@ -17,6 +18,9 @@ import (
 // readOnlyAvailabilityKey is the key that the availability check reads. The item does not have to
 // exist. A read that succeeds is sufficient.
 const readOnlyAvailabilityKey = "$relay-read-only-availability"
+
+// readOnlyInitCheckInterval is the shortest time between two checks of whether the database has data.
+const readOnlyInitCheckInterval = 5 * time.Second
 
 // readOnlyDataStoreConfigurer builds the data store that the SDK uses when Relay must not write to the
 // database.
@@ -156,8 +160,12 @@ func (s *readOnlyDataStore) Upsert(
 	return s.memory.Upsert(kind, key, item)
 }
 
+// IsInitialized does not use the database store, because its cache keeps a false result forever.
 func (s *readOnlyDataStore) IsInitialized() bool {
-	return s.active().IsInitialized()
+	if s.core.hasDataFromLaunchDarkly() {
+		return s.memory.IsInitialized()
+	}
+	return s.core.isDatabaseInitialized()
 }
 
 // IsStatusMonitoringEnabled is true, because the database store reports its status.
@@ -179,10 +187,19 @@ type readOnlyPersistentStore struct {
 	initializedOnce sync.Once
 	closed          chan struct{} // closed when the store closes
 	closedOnce      sync.Once
+	databaseInited  atomic.Bool // true when a check found that the database has data
+	initCheckLock   sync.Mutex
+	lastInitCheck   time.Time
+	now             func() time.Time
 }
 
 func newReadOnlyPersistentStore(inner subsystems.PersistentDataStore) *readOnlyPersistentStore {
-	return &readOnlyPersistentStore{inner: inner, initialized: make(chan struct{}), closed: make(chan struct{})}
+	return &readOnlyPersistentStore{
+		inner:       inner,
+		initialized: make(chan struct{}),
+		closed:      make(chan struct{}),
+		now:         time.Now,
+	}
 }
 
 // setInitialized records that the memory store has the data from LaunchDarkly.
@@ -230,6 +247,29 @@ func (s *readOnlyPersistentStore) GetAll(
 
 func (s *readOnlyPersistentStore) IsInitialized() bool {
 	return s.inner.IsInitialized()
+}
+
+// isDatabaseInitialized tells if the database has data. The database stores treat a failed check as
+// false. The SDK cache keeps that result forever, because the cache TTL is infinite. Then Relay would
+// not see a database that recovers or gets data later. This check reads the database again, at most
+// once in each interval. It keeps a true result. A call during the interval does not wait.
+func (s *readOnlyPersistentStore) isDatabaseInitialized() bool {
+	if s.databaseInited.Load() {
+		return true
+	}
+	s.initCheckLock.Lock()
+	now := s.now()
+	if !s.lastInitCheck.IsZero() && now.Sub(s.lastInitCheck) < readOnlyInitCheckInterval {
+		s.initCheckLock.Unlock()
+		return false
+	}
+	s.lastInitCheck = now
+	s.initCheckLock.Unlock()
+	if s.inner.IsInitialized() {
+		s.databaseInited.Store(true)
+		return true
+	}
+	return false
 }
 
 // IsStoreAvailable does a read, because the availability checks of some stores write. A replica
