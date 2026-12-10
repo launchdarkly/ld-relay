@@ -735,13 +735,11 @@ func TestReceivingBigSegmentsUpdateCausesClientSideInvalidationEvent(t *testing.
 	})
 }
 
-// This method forces the metrics events exporter to post an event to the event publisher, and then triggers a
-// flush of the event publisher. Because both of those actions are asynchronous, it may be necessary to call it
-// more than once to ensure that the newly posted event is included in the flush.
 func TestBigSegmentDataReceivedAfterCloseDoesNotStartBigSegmentPolling(t *testing.T) {
-	// A client's data system can deliver data after the environment has closed, for example when the
-	// build finishes after Close. Close has already closed the synchronizer and the SDK's big segment
-	// wrapper, so a big segment in that data must not start them again: nothing would stop them.
+	// A client's data system can deliver data after the environment has closed. For example, Close can
+	// run while the client build is in flight, and the build delivers data before it returns. Close has
+	// already closed the synchronizer and the SDK's big segment wrapper, so a big segment in that data
+	// must not start them again: nothing would stop them.
 	envConfig := st.EnvMain.Config
 	allConfig := config.Config{}
 
@@ -795,6 +793,9 @@ func TestBigSegmentDataReceivedAfterCloseDoesNotStartBigSegmentPolling(t *testin
 		"the SDK's big segment wrapper started polling the store after Close")
 }
 
+// This method forces the metrics events exporter to post an event to the event publisher, and then triggers a
+// flush of the event publisher. Because both of those actions are asynchronous, it may be necessary to call it
+// more than once to ensure that the newly posted event is included in the flush.
 func flushMetricsEvents(c *envContextImpl) {
 	if c.metricsEventPub != nil {
 		c.metricsEnv.FlushEventsExporter()
