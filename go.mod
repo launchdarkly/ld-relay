@@ -25,10 +25,10 @@ require (
 	github.com/launchdarkly/go-configtypes v1.2.2
 	github.com/launchdarkly/go-jsonstream/v3 v3.1.2
 	github.com/launchdarkly/go-sdk-common/v3 v3.6.0
-	github.com/launchdarkly/go-sdk-events/v3 v3.9.1-0.20261208144542-c4b3edca401d
+	github.com/launchdarkly/go-sdk-events/v3 v3.10.0
 	github.com/launchdarkly/go-server-sdk-consul/v3 v3.0.2
 	github.com/launchdarkly/go-server-sdk-dynamodb/v4 v4.0.3
-	github.com/launchdarkly/go-server-sdk-evaluation/v3 v3.2.1
+	github.com/launchdarkly/go-server-sdk-evaluation/v3 v3.2.0
 	github.com/launchdarkly/go-server-sdk-redis-redigo/v4 v4.0.1
 	github.com/launchdarkly/go-server-sdk/v7 v7.21.2
 	github.com/launchdarkly/go-test-helpers/v3 v3.1.0

@@ -19,9 +19,38 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// The cooldown's ladder, reset threshold, and window timing are covered by go-sdk-events' tests of
-// DeliveryCooldownTracker. These tests cover how the publisher uses the tracker: which outcomes
-// reach it, what a flush does in a window, one token per flush, and resetting on rotation.
+// The cooldown's ladder, reset threshold, and window timing are covered in detail by go-sdk-events'
+// tests of DeliveryCooldownTracker. These tests cover how the publisher uses the tracker: which
+// outcomes reach it, what a flush does in a window, one token per flush, resetting on rotation, and,
+// with a fake clock, a window expiring and the backoff stepping after a failed probe.
+
+// fakeCooldownClock is a clock for a DeliveryCooldownTracker that moves only when a test advances it.
+type fakeCooldownClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeCooldownClock() *fakeCooldownClock {
+	return &fakeCooldownClock{now: time.Unix(1_000_000, 0)}
+}
+
+func (c *fakeCooldownClock) nowFn() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeCooldownClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+// windowRemaining reports how much of the tracker's current window is left.
+func windowRemaining(tracker *ldevents.DeliveryCooldownTracker) time.Duration {
+	_, remaining := tracker.TakeDiscardWarning()
+	return remaining
+}
 
 // countingFlipHandler is an events endpoint whose status code can be flipped mid-test, and which
 // counts the delivery attempts it actually received.
@@ -165,7 +194,9 @@ func (o optionCooldown) apply(p *HTTPEventPublisher) error {
 }
 
 // Each delivery's outcome reaches the tracker as the matching record call, with the token issued
-// for that flush: a success, a recoverable failure (503), and an unexpected failure (401).
+// for that flush: a success, a recoverable failure (503), and an unexpected failure (401). A reset
+// before each flush gives every flush a distinct token, so an outcome reported under an earlier
+// flush's token would fail the check.
 func TestHTTPEventPublisherRecordsEachOutcomeOnTheTracker(t *testing.T) {
 	cooldown := newRecordingCooldown()
 	h := &countingFlipHandler{}
@@ -184,6 +215,7 @@ func TestHTTPEventPublisherRecordsEachOutcomeOnTheTracker(t *testing.T) {
 			{http.StatusServiceUnavailable, "failure"},
 			{http.StatusUnauthorized, "unexpected"},
 		} {
+			cooldown.Reset()
 			h.setStatus(c.status)
 			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
 			publisher.Flush()
@@ -462,5 +494,78 @@ func TestHTTPEventPublisherRecoverableFailureDoesNotCooldown(t *testing.T) {
 			"a recoverable failure must not open a cooldown")
 		_, _, discarded := rec.counts()
 		assert.Equal(t, 0, discarded, "a recoverable failure must not cause any cooldown discards")
+	})
+}
+
+// Once a window has elapsed, the next flush is a probe: it is delivered, delivery resumes, and the
+// resumption is logged.
+func TestHTTPEventPublisherCooldownWindowExpiresAndProbeResumesDelivery(t *testing.T) {
+	clock := newFakeCooldownClock()
+	tracker := ldevents.NewDeliveryCooldownTrackerWithClock(clock.nowFn)
+	rec := &testEventMetrics{}
+	h := &countingFlipHandler{status: http.StatusUnauthorized}
+	logger, logs := logtest.NewMockLogger()
+	logs.SetLevel(slog.LevelDebug)
+
+	httphelpers.WithServer(h, func(server *httptest.Server) {
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), logger,
+			OptionBaseURI(server.URL),
+			OptionEventMetrics{EventMetrics: rec},
+			optionCooldown{cooldown: tracker})
+		defer publisher.Close()
+
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"e1"`))
+		publisher.Flush()
+		assert.Eventually(t, tracker.InCooldown, 2*time.Second, 10*time.Millisecond, "the 401 should open a window")
+
+		// Within the window, a flush is discarded without a delivery attempt.
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"inWindow"`))
+		publisher.Flush()
+		assert.Eventually(t, func() bool { _, _, discarded := rec.counts(); return discarded > 0 }, 2*time.Second, 10*time.Millisecond)
+		assert.Equal(t, 1, h.count())
+
+		// After the window, the probe is delivered and ends the cooldown.
+		h.setStatus(http.StatusAccepted)
+		clock.advance(5*time.Minute + time.Second)
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"probe"`))
+		publisher.Flush()
+		assert.Eventually(t, func() bool { sent, _, _ := rec.counts(); return sent >= 1 }, 2*time.Second, 10*time.Millisecond,
+			"the probe should be delivered once the window has elapsed")
+		assert.Equal(t, 2, h.count())
+		assert.Eventually(t, func() bool {
+			for _, m := range logs.Messages(slog.LevelInfo) {
+				if strings.Contains(m, "event delivery resumed after cooldown") {
+					return true
+				}
+			}
+			return false
+		}, 2*time.Second, 10*time.Millisecond, "the resumption should be logged")
+		assert.False(t, tracker.InCooldown())
+	})
+}
+
+// A probe that fails with another unexpected error opens the next, doubled window.
+func TestHTTPEventPublisherCooldownFailedProbeDoublesWindow(t *testing.T) {
+	clock := newFakeCooldownClock()
+	tracker := ldevents.NewDeliveryCooldownTrackerWithClock(clock.nowFn)
+	h := &countingFlipHandler{status: http.StatusUnauthorized}
+
+	httphelpers.WithServer(h, func(server *httptest.Server) {
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
+			OptionBaseURI(server.URL),
+			optionCooldown{cooldown: tracker})
+		defer publisher.Close()
+
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"e1"`))
+		publisher.Flush()
+		assert.Eventually(t, tracker.InCooldown, 2*time.Second, 10*time.Millisecond, "the 401 should open a window")
+		assert.Equal(t, 5*time.Minute, windowRemaining(tracker))
+
+		clock.advance(5*time.Minute + time.Second)
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"probe"`))
+		publisher.Flush()
+		assert.Eventually(t, tracker.InCooldown, 2*time.Second, 10*time.Millisecond, "the failed probe should open another window")
+		assert.Equal(t, 2, h.count(), "the probe should be attempted")
+		assert.Equal(t, 10*time.Minute, windowRemaining(tracker), "the failed probe should double the window")
 	})
 }

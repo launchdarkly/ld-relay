@@ -45,6 +45,8 @@ type eventSummarizingRelay struct {
 	closer       chan struct{}
 	lock         sync.Mutex
 	closeOnce    sync.Once
+	// cooldownClock is the clock for each queue's delivery cooldown tracker, exposed for testing
+	cooldownClock func() time.Time
 }
 
 type eventSummarizingRelayQueue struct {
@@ -102,7 +104,7 @@ func (er *eventSummarizingRelay) enqueue(metadata EventPayloadMetadata, rawEvent
 	}
 	queue := er.queues[metadata]
 	if queue == nil {
-		cooldownTracker := ldevents.NewDeliveryCooldownTracker()
+		cooldownTracker := ldevents.NewDeliveryCooldownTrackerWithClock(er.cooldownClock)
 		eventsConfig := er.eventsConfig
 		eventsConfig.EventSender = makeEventSender(er.httpClient, er.baseURI, er.remotePath, er.baseHeaders,
 			er.currentCredential, metadata, er.logger)

@@ -58,6 +58,20 @@ func newTestSummarizingRelay(t *testing.T, server *httptest.Server, key config.S
 	return newEventSummarizingRelay(eventsConfig, httpConfig, key, wrapper, slog.Default(), "/bulk", 0, metrics)
 }
 
+// useCooldownClock makes the summarizing relay's queues create trackers that read the given clock.
+func useCooldownClock(er *eventSummarizingRelay, clock *fakeCooldownClock) {
+	er.lock.Lock()
+	er.cooldownClock = clock.nowFn
+	er.lock.Unlock()
+}
+
+// summarizingQueue returns the queue for the given metadata, which must already exist.
+func summarizingQueue(er *eventSummarizingRelay, metadata EventPayloadMetadata) *eventSummarizingRelayQueue {
+	er.lock.Lock()
+	defer er.lock.Unlock()
+	return er.queues[metadata]
+}
+
 func enqueueAndFlush(er *eventSummarizingRelay) {
 	er.enqueue(EventPayloadMetadata{}, []json.RawMessage{json.RawMessage(summarizingCooldownEvent)})
 	er.flush()
@@ -109,21 +123,73 @@ func TestSummarizingRelayStaleOldCredentialFailureDoesNotCoolDownNewCredential(t
 		er := newTestSummarizingRelay(t, server, oldKey, metrics)
 		defer er.close()
 
-		enqueueAndFlush(er)
+		er.enqueue(EventPayloadMetadata{}, []json.RawMessage{json.RawMessage(summarizingCooldownEvent)})
+		flushed := make(chan bool, 1)
+		processor := summarizingQueue(er, EventPayloadMetadata{}).eventProcessor
+		go func() { flushed <- processor.FlushBlocking(5 * time.Second) }()
 		assert.Equal(t, string(oldKey), helpers.RequireValue(t, h.requests, time.Second))
 
 		// The old credential's delivery is held in flight while the credential is replaced, then
-		// rejected. The flush worker that sent it records the failed send just before it hands the
-		// result to its processor, so waiting for that keeps the next flush from racing the rejection.
+		// rejected. The blocking flush returns only after the flush worker has handed the 401 to the
+		// processor, and the processor handles results before its next message, so the next flush
+		// below cannot race the rejection.
 		er.replaceCredential(newKey)
 		close(h.release)
-		require.Eventually(t, func() bool {
-			_, failed, _ := metrics.counts()
-			return failed > 0
-		}, time.Second, 5*time.Millisecond, "the old credential's 401 should reach the processor that sent it")
+		require.True(t, helpers.RequireValue(t, flushed, 5*time.Second), "the old credential's delivery should complete")
 
 		enqueueAndFlush(er)
 		assert.Equal(t, string(newKey), helpers.RequireValue(t, h.requests, time.Second),
 			"the stale 401 must not have opened a window against the new credential")
+	})
+}
+
+// Once a window has elapsed, the next flush is a probe: it is delivered and delivery resumes.
+func TestSummarizingRelayCooldownWindowExpiresAndProbeResumesDelivery(t *testing.T) {
+	h := &countingFlipHandler{status: http.StatusUnauthorized}
+
+	httphelpers.WithServer(h, func(server *httptest.Server) {
+		clock := newFakeCooldownClock()
+		er := newTestSummarizingRelay(t, server, testSDKKey, nil)
+		defer er.close()
+		useCooldownClock(er, clock)
+
+		enqueueAndFlush(er)
+		tracker := summarizingQueue(er, EventPayloadMetadata{}).cooldownTracker
+		require.Eventually(t, tracker.InCooldown, 2*time.Second, 10*time.Millisecond, "the 401 should open a window")
+
+		// Within the window, a flush is discarded without a delivery attempt.
+		enqueueAndFlush(er)
+		assert.Never(t, func() bool { return h.count() > 1 }, 200*time.Millisecond, 20*time.Millisecond)
+
+		// After the window, the probe is delivered and ends the cooldown.
+		h.setStatus(http.StatusAccepted)
+		clock.advance(5*time.Minute + time.Second)
+		enqueueAndFlush(er)
+		assert.Eventually(t, func() bool { return h.count() == 2 }, 2*time.Second, 10*time.Millisecond,
+			"the probe should be delivered once the window has elapsed")
+		assert.Eventually(t, func() bool { return !tracker.InCooldown() }, 2*time.Second, 10*time.Millisecond)
+	})
+}
+
+// A probe that fails with another unexpected error opens the next, doubled window.
+func TestSummarizingRelayCooldownFailedProbeDoublesWindow(t *testing.T) {
+	h := &countingFlipHandler{status: http.StatusUnauthorized}
+
+	httphelpers.WithServer(h, func(server *httptest.Server) {
+		clock := newFakeCooldownClock()
+		er := newTestSummarizingRelay(t, server, testSDKKey, nil)
+		defer er.close()
+		useCooldownClock(er, clock)
+
+		enqueueAndFlush(er)
+		tracker := summarizingQueue(er, EventPayloadMetadata{}).cooldownTracker
+		require.Eventually(t, tracker.InCooldown, 2*time.Second, 10*time.Millisecond, "the 401 should open a window")
+		assert.Equal(t, 5*time.Minute, windowRemaining(tracker))
+
+		clock.advance(5*time.Minute + time.Second)
+		enqueueAndFlush(er)
+		require.Eventually(t, tracker.InCooldown, 2*time.Second, 10*time.Millisecond, "the failed probe should open another window")
+		assert.Equal(t, 2, h.count(), "the probe should be attempted")
+		assert.Equal(t, 10*time.Minute, windowRemaining(tracker), "the failed probe should double the window")
 	})
 }

@@ -437,7 +437,7 @@ func (p *HTTPEventPublisher) flush() {
 			case result.IsUnexpectedFailure():
 				eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{StatusCode: result.StatusCode})
 				if window, opened := p.cooldown.RecordUnexpectedFailure(windowToken); opened {
-					p.logger.Warn("pausing event delivery after an unexpected failure (for example an invalid SDK key); it will resume automatically", "cooldown", window.Round(time.Second))
+					p.logger.Error("event delivery failed with an unexpected error; event delivery will not be attempted until the cooldown ends", "status", result.StatusCode, "cooldown", window.Round(time.Second))
 				}
 			default:
 				eventMetrics.RecordEventsFailedSend(count, EventSendFailureMetadata{StatusCode: result.StatusCode})
