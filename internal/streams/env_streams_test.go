@@ -211,6 +211,31 @@ func TestCloseEnvStreamsClosesAll(t *testing.T) {
 	assert.False(t, esp2V2.closed)
 }
 
+func TestUpdatesAfterCloseGoToNoStream(t *testing.T) {
+	// A closed stream provider still publishes to its eventsource server. That server is shared, so
+	// the update can reach another environment on the same credential, and once the server has closed,
+	// the publish blocks forever.
+	sp := &mockStreamProvider{credentialOfDesiredType: config.SDKKey("")}
+
+	store := makeMockStore(nil, nil)
+	es := NewEnvStreams([]StreamProvider{sp}, store, 0, slog.Default())
+
+	es.AddCredential(config.SDKKey("sdk-key1"))
+	require.Len(t, sp.createdStreamsV1, 1)
+	require.Len(t, sp.createdStreamsV2, 1)
+	esp, espV2 := sp.createdStreamsV1[0], sp.createdStreamsV2[0]
+
+	require.NoError(t, es.Close())
+
+	es.Apply(*fdv2ChangeSet)
+	es.InvalidateClientSideState()
+
+	assert.Len(t, esp.allDataUpdates, 0)
+	assert.Len(t, espV2.allDataUpdates, 0)
+	assert.Equal(t, 0, esp.clientSideUps)
+	assert.Equal(t, 0, espV2.clientSideUps)
+}
+
 func TestSetBasisGoesToAllStreams(t *testing.T) {
 	sp := &mockStreamProvider{credentialOfDesiredType: config.SDKKey("")}
 

@@ -154,10 +154,23 @@ func (es *EnvStreams) InvalidateClientSideState() {
 }
 
 // Close shuts down all currently active streams for this environment and releases its resources.
+//
+// The streams are also forgotten, so updates that arrive after Close go to no stream. An update
+// can still arrive: a data system that the environment has not stopped yet can deliver one. A
+// closed stream provider would still publish it to its eventsource server. Environments share
+// that server, so the update would reach an environment that has since registered the same
+// credential. When the server has closed too, the publish blocks forever. Close does not wait for
+// a publish that is in progress, so an Apply that took the list of streams before Close can still
+// reach a closed stream.
 func (es *EnvStreams) Close() error {
+	es.lock.Lock()
+	streams := es.activeStreams
+	es.activeStreams = nil
+	es.lock.Unlock()
+
 	close(es.closeCh)
-	for _, esp := range es.getEnvStreamProviders() {
-		esp.Close()
+	for _, s := range streams {
+		s.envStreamProvider.Close()
 	}
 	return nil
 }

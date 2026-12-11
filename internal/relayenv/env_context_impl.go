@@ -1111,18 +1111,22 @@ func (c *envContextImpl) bigSegmentSyncConfigured() bool {
 
 func (c *envContextImpl) setBigSegmentsExist() {
 	c.mu.Lock()
-	firstTime := !c.bigSegmentsExist
-	c.bigSegmentsExist = true
-	// Start the synchronizer while holding the lock. Starting it afterwards could start one that a
-	// concurrent re-anchor has already retired. Start only launches a goroutine, so holding c.mu is
-	// safe here.
-	started := firstTime && c.bigSegmentSync != nil
-	if started {
-		c.bigSegmentSync.Start()
-	}
-	c.mu.Unlock()
+	defer c.mu.Unlock()
 
-	if started {
+	// Close sets c.closed before it closes the synchronizer and the SDK's big segment wrapper. The
+	// wrapper does not record that it has closed, so polling started after its Close never stops.
+	// A client can still deliver data after Close, so check c.closed and start in one critical
+	// section: a start either comes before Close, which then stops it, or does not happen. Holding
+	// c.mu also keeps a start from reaching a synchronizer that a concurrent re-anchor has already
+	// retired. Start and SetPollingActive launch goroutines and wait on nothing that takes c.mu, so
+	// holding c.mu is safe here.
+	if c.closed || c.bigSegmentsExist {
+		return
+	}
+	c.bigSegmentsExist = true
+
+	if c.bigSegmentSync != nil {
+		c.bigSegmentSync.Start()
 		c.sdkBigSegments.SetPollingActive(true) // has no effect if already active
 	}
 }
