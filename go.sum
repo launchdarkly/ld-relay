@@ -196,8 +196,8 @@ github.com/launchdarkly/go-sdk-common/v3 v3.6.0 h1:DxDfcNcRMxN2E8X7aWfOLcVvHgD2i
 github.com/launchdarkly/go-sdk-common/v3 v3.6.0/go.mod h1:HUhSIcObNywBajTAiYT/U/llpHzGL7HMdVVBm7Nyy+E=
 github.com/launchdarkly/go-sdk-common/v4 v4.0.0 h1:hN8b0RSUKFQRJJwfhPx6//jrIoqb/XpZa7elgv7X4Rc=
 github.com/launchdarkly/go-sdk-common/v4 v4.0.0/go.mod h1:63/i9XBMWoHRUCcRdYpeDrFGJAawpTgwFD53knn5M18=
-github.com/launchdarkly/go-sdk-events/v3 v3.8.1 h1:gDR/1yg7mP7lbFPa5F+A4FfRC4B5AOYvF7gp6tMARNI=
-github.com/launchdarkly/go-sdk-events/v3 v3.8.1/go.mod h1:dmhlNVS8zxMyjvQE1eOHMP/rKz0fKtiWn53/Ol+S+IE=
+github.com/launchdarkly/go-sdk-events/v3 v3.10.0 h1:Uny5VKhb4aiRiKpk+TLIka3ye9WSdnAKl3F31j/J2Xg=
+github.com/launchdarkly/go-sdk-events/v3 v3.10.0/go.mod h1:dmhlNVS8zxMyjvQE1eOHMP/rKz0fKtiWn53/Ol+S+IE=
 github.com/launchdarkly/go-semver v1.0.3 h1:agIy/RN3SqeQDIfKkl+oFslEdeIs7pgsJBs3CdCcGQM=
 github.com/launchdarkly/go-semver v1.0.3/go.mod h1:xFmMwXba5Mb+3h72Z+VeSs9ahCvKo2QFUTHRNHVqR28=
 github.com/launchdarkly/go-server-sdk-consul/v3 v3.0.2 h1:iOW5uo9cARmLFyTA++AEnnzbrl4AYZVlTjNvMrcJc9k=

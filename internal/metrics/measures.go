@@ -12,15 +12,16 @@ import (
 
 // Instruments holds the OTel metric instruments used for recording metrics.
 type Instruments struct {
-	connections         metric.Int64UpDownCounter // active connections (+1/-1)
-	requests            metric.Int64Counter       // cumulative count of requests received
-	requestDuration     metric.Float64Histogram   // request duration in seconds
-	eventsReceivedBytes metric.Int64Counter       // cumulative bytes of event data received
-	eventsDropped       metric.Int64Counter       // cumulative count of events dropped due to capacity overflow
-	eventsSent          metric.Int64Counter       // cumulative count of events successfully sent
-	eventsFailedSend    metric.Int64Counter       // cumulative count of events that failed to send
-	eventsBytesSent     metric.Int64Counter       // cumulative bytes of event payloads successfully sent
-	pendingEvents       metric.Int64Gauge         // current number of events pending delivery
+	connections           metric.Int64UpDownCounter // active connections (+1/-1)
+	requests              metric.Int64Counter       // cumulative count of requests received
+	requestDuration       metric.Float64Histogram   // request duration in seconds
+	eventsReceivedBytes   metric.Int64Counter       // cumulative bytes of event data received
+	eventsDropped         metric.Int64Counter       // cumulative count of events dropped due to capacity overflow
+	eventsDroppedCooldown metric.Int64Counter       // cumulative count of events discarded during an event-delivery cooldown window
+	eventsSent            metric.Int64Counter       // cumulative count of events successfully sent
+	eventsFailedSend      metric.Int64Counter       // cumulative count of events that failed to send
+	eventsBytesSent       metric.Int64Counter       // cumulative bytes of event payloads successfully sent
+	pendingEvents         metric.Int64Gauge         // current number of events pending delivery
 }
 
 // Measure identifies what to record in the usage data Relay reports to LaunchDarkly. The platform
@@ -91,6 +92,12 @@ func newInstruments(meter metric.Meter) (*Instruments, error) {
 	if err != nil {
 		return nil, err
 	}
+	eventsDroppedCooldown, err := meter.Int64Counter(eventsDroppedCooldownMeasureName,
+		metric.WithDescription("Events discarded without a delivery attempt because event delivery was in a cooldown window"),
+		metric.WithUnit("{event}"))
+	if err != nil {
+		return nil, err
+	}
 	eventsSent, err := meter.Int64Counter(eventsSentMeasureName,
 		metric.WithDescription("Events successfully sent"),
 		metric.WithUnit("{event}"))
@@ -116,15 +123,16 @@ func newInstruments(meter metric.Meter) (*Instruments, error) {
 		return nil, err
 	}
 	return &Instruments{
-		connections:         connections,
-		requests:            requests,
-		requestDuration:     requestDuration,
-		eventsReceivedBytes: eventsReceivedBytes,
-		eventsDropped:       eventsDropped,
-		eventsSent:          eventsSent,
-		eventsFailedSend:    eventsFailedSend,
-		eventsBytesSent:     eventsBytesSent,
-		pendingEvents:       pendingEvents,
+		connections:           connections,
+		requests:              requests,
+		requestDuration:       requestDuration,
+		eventsReceivedBytes:   eventsReceivedBytes,
+		eventsDropped:         eventsDropped,
+		eventsDroppedCooldown: eventsDroppedCooldown,
+		eventsSent:            eventsSent,
+		eventsFailedSend:      eventsFailedSend,
+		eventsBytesSent:       eventsBytesSent,
+		pendingEvents:         pendingEvents,
 	}, nil
 }
 
@@ -270,6 +278,15 @@ func (r *EventMetricsRecorder) RecordEventsBytesSent(bytes int) {
 // a status code would invent a response that never arrived.
 func (r *EventMetricsRecorder) RecordEventsFailedSend(count int, metadata ldevents.EventSendFailureMetadata) {
 	if r.instruments == nil || count <= 0 {
+		return
+	}
+	if metadata.DiscardedInCooldown {
+		// No delivery was attempted: the batch was discarded during an event-delivery cooldown
+		// window. Record it on its own counter instead of the failed-send counter, so a cooldown
+		// backoff (which repeats once per flush for the length of the window) is not conflated with
+		// real delivery failures. The unexpected failure that opened the window is still recorded as
+		// a normal failed send by the delivery that actually got the error response.
+		r.instruments.eventsDroppedCooldown.Add(context.Background(), int64(count), metric.WithAttributeSet(r.envAttrs))
 		return
 	}
 	kvs := make([]attribute.KeyValue, len(r.envKVs), len(r.envKVs)+2)
