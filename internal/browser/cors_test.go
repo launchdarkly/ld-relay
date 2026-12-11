@@ -81,6 +81,7 @@ func TestDefaultAllowedHeaders(t *testing.T) {
 		"Cache-Control",
 		"Content-Type",
 		"Content-Length",
+		"Content-Encoding",
 		"Accept-Encoding",
 		"X-LaunchDarkly-User-Agent",
 		"X-LaunchDarkly-Payload-ID",
