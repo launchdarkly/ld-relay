@@ -489,6 +489,59 @@ func TestOnlyAFullTransferFollowsAnErrorThatAnsweredAPresentation(t *testing.T) 
 	}
 }
 
+// A rejection can be a stale error, so the server can still open the presentation with a full
+// transfer. A rejected credential that configuration drops is withdrawn rather than forgotten,
+// or the server would keep a registration that the registry ignores. Without a connection there
+// is no presentation, so the credential is forgotten.
+func TestADroppedRejectedCredentialIsWithdrawn(t *testing.T) {
+	t.Run("connected", func(t *testing.T) {
+		f := newFixture(t)
+		f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+		f.connect(wire.Welcome{})
+		f.deliver(scopeError("sdk-viewA", wire.ErrorInvalidKey))
+
+		f.registry.SetDesired("sdk-env", nil)
+		assert.Equal(t, removed("sdk-viewA"), f.reconcile())
+		assert.False(t, f.known("sdk-viewA"))
+	})
+
+	t.Run("disconnected", func(t *testing.T) {
+		f := newFixture(t)
+		f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+		f.connect(wire.Welcome{})
+		f.deliver(scopeError("sdk-viewA", wire.ErrorInvalidKey), session.Disconnected{})
+
+		f.registry.SetDesired("sdk-env", nil)
+		assert.Empty(t, f.reconcile())
+		assert.False(t, f.known("sdk-viewA"))
+	})
+}
+
+// An error frees the slot of a credential it answers, so a waiting credential can register at
+// once. When the error was stale, the server registers both and refuses the extra one with
+// scope-limit, which keeps the bound. The registry then agrees with the server.
+func TestTheServerKeepsTheBoundAfterAStaleError(t *testing.T) {
+	f := newFixture(t)
+	f.registry.SetDesired("sdk-env", want("sdk-a"))
+	f.connect(wire.Welcome{MaxScopes: 2})
+	f.hydrate("sdk-a", "sel-a")
+	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b"))
+	assert.Equal(t, added("sdk-b"), f.reconcile())
+	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b", "sdk-c"))
+	assert.Empty(t, f.reconcile(), "the bound is full")
+
+	f.deliver(scopeError("sdk-b", wire.ErrorInvalidKey))
+	assert.Equal(t, added("sdk-c"), f.reconcile())
+
+	f.hydrate("sdk-b", "sel-b")
+	f.deliver(scopeError("sdk-c", wire.ErrorScopeLimit))
+
+	assert.Equal(t, Synced, f.state("sdk-a"))
+	assert.Equal(t, Synced, f.state("sdk-b"))
+	assert.Equal(t, Refused, f.state("sdk-c"))
+	assert.Empty(t, f.reconcile(), "the bound is full again")
+}
+
 // A scope-tagged message for a credential that is not presented is ignored.
 func TestMessagesForACredentialNotPresentedAreIgnored(t *testing.T) {
 	f := newFixture(t)

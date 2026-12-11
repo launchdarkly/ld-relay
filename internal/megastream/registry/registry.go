@@ -489,6 +489,16 @@ func (r *Registry) plan() []action {
 			if r.connected {
 				actions = append(actions, action{key: key, previous: sc.state})
 			}
+		case Rejected:
+			// The rejection can be a stale error from an earlier registration. Then the
+			// server can still open this presentation with a full transfer. A withdrawal
+			// stops that answer, and the server ignores it when nothing is registered.
+			// A new connection has no presentation, so the credential is forgotten.
+			if r.connected {
+				actions = append(actions, action{key: key, previous: sc.state})
+			} else {
+				r.forgetLocked(key)
+			}
 		default:
 			r.forgetLocked(key)
 		}
