@@ -46,8 +46,10 @@ func (c *fakeCooldownClock) advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-// windowRemaining reports how much of the tracker's current window is left.
-func windowRemaining(tracker *ldevents.DeliveryCooldownTracker) time.Duration {
+// windowRemaining reports how much of the tracker's current window is left. It reads this through
+// TakeDiscardWarning, so it also uses up the window's one discard warning: the window's next
+// discard then logs at debug, not warn.
+func windowRemaining(tracker deliveryCooldown) time.Duration {
 	_, remaining := tracker.TakeDiscardWarning()
 	return remaining
 }
@@ -196,7 +198,9 @@ func (o optionCooldown) apply(p *HTTPEventPublisher) error {
 // Each delivery's outcome reaches the tracker as the matching record call, with the token issued
 // for that flush: a success, a recoverable failure (503), and an unexpected failure (401). A reset
 // before each flush gives every flush a distinct token, so an outcome reported under an earlier
-// flush's token would fail the check.
+// flush's token would fail the check. A token taken afresh when the outcome arrives would equal
+// the flush's token here; TestHTTPEventPublisherCooldownRotationMidFlushDoesNotReopenWindow covers
+// that.
 func TestHTTPEventPublisherRecordsEachOutcomeOnTheTracker(t *testing.T) {
 	cooldown := newRecordingCooldown()
 	h := &countingFlipHandler{}
@@ -405,9 +409,9 @@ func TestHTTPEventPublisherCooldownRotationMidFlushDoesNotReopenWindow(t *testin
 	})
 }
 
-// A single flush can fan out to several failing metadata queues. They share one token, so exactly
-// one window must open; the ladder must not step once per queue (which would make the window at
-// least 10 minutes).
+// A single flush can fan out to several failing metadata queues. Exactly one window must open; the
+// ladder must not step once per queue (which would make the window at least 10 minutes). The first
+// failure opens the window, and the tracker ignores the rest because they share its now-stale token.
 func TestHTTPEventPublisherCooldownMultiQueueFlushOpensSingleWindow(t *testing.T) {
 	rec := &testEventMetrics{}
 	h := &countingFlipHandler{status: http.StatusUnauthorized}
@@ -428,13 +432,9 @@ func TestHTTPEventPublisherCooldownMultiQueueFlushOpensSingleWindow(t *testing.T
 
 		// Each outcome reaches the tracker just after its failed send is counted.
 		assert.Eventually(t, publisher.cooldown.InCooldown, 2*time.Second, 10*time.Millisecond)
-		windowRemaining := func() time.Duration {
-			_, remaining := publisher.cooldown.TakeDiscardWarning()
-			return remaining
-		}
-		assert.Never(t, func() bool { return windowRemaining() > 5*time.Minute }, 200*time.Millisecond, 20*time.Millisecond,
+		assert.Never(t, func() bool { return windowRemaining(publisher.cooldown) > 5*time.Minute }, 200*time.Millisecond, 20*time.Millisecond,
 			"a single window opened, not one per queue")
-		assert.Greater(t, windowRemaining(), 4*time.Minute)
+		assert.Greater(t, windowRemaining(publisher.cooldown), 4*time.Minute)
 	})
 }
 
@@ -544,14 +544,16 @@ func TestHTTPEventPublisherCooldownWindowExpiresAndProbeResumesDelivery(t *testi
 	})
 }
 
-// A probe that fails with another unexpected error opens the next, doubled window.
+// A probe that fails with another unexpected error opens the next, doubled window. Each window's
+// opening is logged at error with the status code and the window's length.
 func TestHTTPEventPublisherCooldownFailedProbeDoublesWindow(t *testing.T) {
 	clock := newFakeCooldownClock()
 	tracker := ldevents.NewDeliveryCooldownTrackerWithClock(clock.nowFn)
 	h := &countingFlipHandler{status: http.StatusUnauthorized}
+	logger, logs := logtest.NewMockLogger()
 
 	httphelpers.WithServer(h, func(server *httptest.Server) {
-		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), logger,
 			OptionBaseURI(server.URL),
 			optionCooldown{cooldown: tracker})
 		defer publisher.Close()
@@ -567,5 +569,23 @@ func TestHTTPEventPublisherCooldownFailedProbeDoublesWindow(t *testing.T) {
 		assert.Eventually(t, tracker.InCooldown, 2*time.Second, 10*time.Millisecond, "the failed probe should open another window")
 		assert.Equal(t, 2, h.count(), "the probe should be attempted")
 		assert.Equal(t, 10*time.Minute, windowRemaining(tracker), "the failed probe should double the window")
+
+		// The delivery goroutine logs just after the window opens, so wait for both lines.
+		var opened []logtest.Entry
+		assert.Eventually(t, func() bool {
+			opened = nil
+			for _, e := range logs.EntriesForLevel(slog.LevelError) {
+				if strings.Contains(e.Message, "event delivery failed with an unexpected error") {
+					opened = append(opened, e)
+				}
+			}
+			return len(opened) == 2
+		}, 2*time.Second, 10*time.Millisecond, "each window's opening should be logged at error")
+		if len(opened) == 2 {
+			for i, window := range []time.Duration{5 * time.Minute, 10 * time.Minute} {
+				assert.Equal(t, int64(http.StatusUnauthorized), opened[i].Attrs["status"])
+				assert.Equal(t, window, opened[i].Attrs["cooldown"])
+			}
+		}
 	})
 }
