@@ -570,7 +570,8 @@ func TestHTTPEventPublisherCooldownFailedProbeDoublesWindow(t *testing.T) {
 		assert.Equal(t, 2, h.count(), "the probe should be attempted")
 		assert.Equal(t, 10*time.Minute, windowRemaining(tracker), "the failed probe should double the window")
 
-		// The delivery goroutine logs just after the window opens, so wait for both lines.
+		// Each delivery goroutine logs just after its window opens, so the two lines can be captured in
+		// either order: wait for both, then match them by window length.
 		var opened []logtest.Entry
 		assert.Eventually(t, func() bool {
 			opened = nil
@@ -581,11 +582,11 @@ func TestHTTPEventPublisherCooldownFailedProbeDoublesWindow(t *testing.T) {
 			}
 			return len(opened) == 2
 		}, 2*time.Second, 10*time.Millisecond, "each window's opening should be logged at error")
-		if len(opened) == 2 {
-			for i, window := range []time.Duration{5 * time.Minute, 10 * time.Minute} {
-				assert.Equal(t, int64(http.StatusUnauthorized), opened[i].Attrs["status"])
-				assert.Equal(t, window, opened[i].Attrs["cooldown"])
-			}
+		windows := make([]any, 0, len(opened))
+		for _, e := range opened {
+			assert.Equal(t, int64(http.StatusUnauthorized), e.Attrs["status"])
+			windows = append(windows, e.Attrs["cooldown"])
 		}
+		assert.ElementsMatch(t, []any{5 * time.Minute, 10 * time.Minute}, windows)
 	})
 }
