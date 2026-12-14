@@ -2,6 +2,13 @@
 
 All notable changes to the LaunchDarkly Relay will be documented in this file. This project adheres to [Semantic Versioning](http://semver.org).
 
+## [9.3.0](https://github.com/launchdarkly/ld-relay/compare/v9.2.0...v9.3.0) (2026-12-11)
+
+
+### Features
+
+* adopt the event-delivery cooldown in the Relay Proxy ([#1015](https://github.com/launchdarkly/ld-relay/issues/1015)) ([f399546](https://github.com/launchdarkly/ld-relay/commit/f399546c0e5fee866a8d143f80f43f7ed99f92a5))
+
 ## [9.2.0](https://github.com/launchdarkly/ld-relay/compare/v9.1.0...v9.2.0) (2026-12-11)
 
 
