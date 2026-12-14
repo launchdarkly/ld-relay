@@ -3,6 +3,7 @@ package bigsegments
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -103,70 +104,78 @@ func newRedisBigSegmentStore(
 	return &store, nil
 }
 
+// redisMaxPatchAttempts is how many times applyPatch runs its transaction when another writer
+// changes the lock key between WATCH and EXEC.
+const redisMaxPatchAttempts = 3
+
 // applyPatch is used to apply updates to the store.
+//
+// It returns (false, nil) only when the stored cursor does not match the patch's previous
+// version. Every other failure is returned as an error, so that the synchronizer backs off
+// instead of re-polling immediately with a cursor it cannot advance.
 func (r *redisBigSegmentStore) applyPatch(patch bigSegmentPatch) (bool, error) {
+	var err error
+	for attempt := 0; attempt < redisMaxPatchAttempts; attempt++ {
+		var updated bool
+		updated, err = r.tryApplyPatch(patch)
+		if !errors.Is(err, redis.TxFailedErr) {
+			return updated, err
+		}
+		// Another writer, typically a Relay instance sharing this store, changed the lock key
+		// after our WATCH. Its write may have moved the cursor, so the next attempt reads it
+		// again before deciding whether this patch still applies.
+	}
+	return false, fmt.Errorf("big segment patch to version %q kept conflicting with other writers: %w",
+		patch.Version, err)
+}
+
+// tryApplyPatch makes a single attempt to apply a patch. It returns redis.TxFailedErr if the
+// lock key changed between WATCH and EXEC.
+func (r *redisBigSegmentStore) tryApplyPatch(patch bigSegmentPatch) (bool, error) {
 	ctx := context.Background()
 
 	updated := false
 
 	err := r.client.Watch(ctx, func(tx *redis.Tx) error {
-		cursor, err := r.client.Get(ctx, redisCursorKey(r.prefix)).Result()
+		// Every write of the cursor also writes the lock key in the same transaction, so the
+		// WATCH on the lock key makes EXEC fail if the cursor changes after this read.
+		cursor, err := tx.Get(ctx, redisCursorKey(r.prefix)).Result()
 		if err != nil && err != redis.Nil {
 			return err
 		}
 
 		if err == nil && cursor != patch.PreviousVersion {
-			return err
+			return nil
 		}
 
-		result, err := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-			err = pipe.Set(ctx, redisLockKey(r.prefix), "", 0).Err()
-			if err != nil {
-				return err
-			}
-
-			err = pipe.Set(ctx, redisCursorKey(r.prefix), patch.Version, 0).Err()
-			if err != nil {
-				return err
-			}
+		// TxPipelined returns redis.TxFailedErr if the watched key changed, a Redis error such as
+		// EXECABORT if the server rejected a command while queueing it (OOM, READONLY, NOPERM),
+		// the first command's error if one failed during EXEC, or a network error. Redis does not
+		// roll back the other commands when one fails during EXEC.
+		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			pipe.Set(ctx, redisLockKey(r.prefix), "", 0)
+			pipe.Set(ctx, redisCursorKey(r.prefix), patch.Version, 0)
 
 			for _, v := range patch.Changes.Included.Add {
-				err := pipe.SAdd(ctx, redisIncludeKey(r.prefix, v), patch.SegmentID).Err()
-				if err != nil {
-					return err
-				}
+				pipe.SAdd(ctx, redisIncludeKey(r.prefix, v), patch.SegmentID)
 			}
 
 			for _, v := range patch.Changes.Included.Remove {
-				err := pipe.SRem(ctx, redisIncludeKey(r.prefix, v), patch.SegmentID).Err()
-				if err != nil {
-					return err
-				}
+				pipe.SRem(ctx, redisIncludeKey(r.prefix, v), patch.SegmentID)
 			}
 
 			for _, v := range patch.Changes.Excluded.Add {
-				err := pipe.SAdd(ctx, redisExcludeKey(r.prefix, v), patch.SegmentID).Err()
-				if err != nil {
-					return err
-				}
+				pipe.SAdd(ctx, redisExcludeKey(r.prefix, v), patch.SegmentID)
 			}
 
 			for _, v := range patch.Changes.Excluded.Remove {
-				err := pipe.SRem(ctx, redisExcludeKey(r.prefix, v), patch.SegmentID).Err()
-				if err != nil {
-					return err
-				}
+				pipe.SRem(ctx, redisExcludeKey(r.prefix, v), patch.SegmentID)
 			}
 
 			return nil
 		})
 		if err != nil {
-			return nil
-		}
-		for _, r := range result {
-			if r.Err() != nil {
-				return r.Err()
-			}
+			return err
 		}
 		updated = true
 		return nil
