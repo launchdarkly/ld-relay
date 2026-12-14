@@ -286,6 +286,30 @@ func (store *dynamoDBBigSegmentStore) GetSynchronizedOn() (ldtime.UnixMillisecon
 	return 0, nil
 }
 
+func (store *dynamoDBBigSegmentStore) clearCursor(expected string) (bool, error) {
+	metadataKey := dynamoDBMetadataKey(store.prefix)
+	_, err := store.client.UpdateItem(store.context, &dynamodb.UpdateItemInput{
+		TableName: aws.String(store.table),
+		Key: map[string]types.AttributeValue{
+			tablePartitionKey: attrValueOfString(metadataKey),
+			tableSortKey:      attrValueOfString(metadataKey),
+		},
+		// applyPatch writes the cursor under the same kind of condition, so whichever write
+		// lands second fails its check instead of overwriting the other.
+		ConditionExpression:      aws.String("#0 = :0"),
+		UpdateExpression:         aws.String("REMOVE #0"),
+		ExpressionAttributeNames: map[string]string{"#0": dynamoDBCursorAttr},
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":0": attrValueOfString(expected),
+		},
+	})
+	var conditionErr *types.ConditionalCheckFailedException
+	if errors.As(err, &conditionErr) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (store *dynamoDBBigSegmentStore) Close() error {
 	store.cancelContext()
 	return nil

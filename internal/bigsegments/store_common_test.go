@@ -156,6 +156,96 @@ func testGenericAll(
 		})
 	})
 
+	t.Run("clearCursor", func(t *testing.T) {
+		withBigSegmentStore(t, func(store BigSegmentStore, operations bigSegmentOperations) {
+			syncTime := ldtime.UnixMillisecondTime(99999)
+			require.NoError(t, store.setSynchronizedOn(syncTime))
+			for _, patch := range []bigSegmentPatch{patch1, patch2, patch3, patch4} {
+				success, err := store.applyPatch(patch)
+				require.NoError(t, err)
+				require.True(t, success)
+			}
+
+			// Clear the cursor after a synchronization.
+			cleared, err := store.clearCursor(patch4.Version)
+			require.NoError(t, err)
+			assert.True(t, cleared)
+
+			// Only the cursor is gone; membership and the synchronization time remain.
+			cursor, err := store.getCursor()
+			require.NoError(t, err)
+			assert.Equal(t, "", cursor)
+			storedSyncTime, err := store.GetSynchronizedOn()
+			require.NoError(t, err)
+			assert.Equal(t, syncTime, storedSyncTime)
+			included, err := operations.isUserIncluded(patch2.SegmentID, patch2.Changes.Included.Add[0])
+			require.NoError(t, err)
+			assert.True(t, included)
+			excluded, err := operations.isUserExcluded(patch2.SegmentID, patch2.Changes.Excluded.Add[0])
+			require.NoError(t, err)
+			assert.True(t, excluded)
+
+			// A full synchronization can start again from the empty cursor.
+			success, err := store.applyPatch(patch1)
+			require.NoError(t, err)
+			assert.True(t, success)
+		})
+	})
+
+	t.Run("clearCursorEmptyStore", func(t *testing.T) {
+		withBigSegmentStore(t, func(store BigSegmentStore, operations bigSegmentOperations) {
+			// Clear the cursor of a store that holds nothing.
+			cleared, err := store.clearCursor("")
+
+			// Nothing is cleared and the store still has no cursor.
+			require.NoError(t, err)
+			assert.False(t, cleared)
+			cursor, err := store.getCursor()
+			require.NoError(t, err)
+			assert.Equal(t, "", cursor)
+		})
+	})
+
+	t.Run("clearCursorAfterItChanged", func(t *testing.T) {
+		withBigSegmentStore(t, func(store BigSegmentStore, operations bigSegmentOperations) {
+			for _, patch := range []bigSegmentPatch{patch1, patch3, patch4} {
+				success, err := store.applyPatch(patch)
+				require.NoError(t, err)
+				require.True(t, success)
+			}
+
+			// Clear a cursor that has since been advanced past.
+			cleared, err := store.clearCursor(patch3.Version)
+
+			// The newer cursor is kept.
+			require.NoError(t, err)
+			assert.False(t, cleared)
+			cursor, err := store.getCursor()
+			require.NoError(t, err)
+			assert.Equal(t, patch4.Version, cursor)
+		})
+	})
+
+	t.Run("patchFollowingVersionRejectedWithoutCursor", func(t *testing.T) {
+		withBigSegmentStore(t, func(store BigSegmentStore, operations bigSegmentOperations) {
+			patch := newPatchBuilder("segment.g1", "4b748182441b808549a03c19", "652ec9b74997e612346d9482").
+				addIncludes("included1").build()
+
+			// Apply a patch that follows a version to a store with no cursor.
+			success, err := store.applyPatch(patch)
+
+			// It is rejected, so neither the cursor nor membership changes.
+			require.NoError(t, err)
+			assert.False(t, success)
+			cursor, err := store.getCursor()
+			require.NoError(t, err)
+			assert.Equal(t, "", cursor)
+			included, err := operations.isUserIncluded(patch.SegmentID, "included1")
+			require.NoError(t, err)
+			assert.False(t, included)
+		})
+	})
+
 	t.Run("patchLarge", func(t *testing.T) {
 		withBigSegmentStore(t, func(store BigSegmentStore, operations bigSegmentOperations) {
 			userCount := 50
