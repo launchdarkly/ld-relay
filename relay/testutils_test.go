@@ -39,6 +39,17 @@ func (h relayTestHelper) awaitEnvironment(envID c.EnvironmentID) relayenv.EnvCon
 	return h.awaitEnvironmentFor(envID, time.Second)
 }
 
+// awaitEnvironmentWithClient waits for the environment and for its SDK client to be installed. The
+// environment can be found before its client is installed, and until then Relay answers SDK
+// requests for it with a 503.
+func (h relayTestHelper) awaitEnvironmentWithClient(envID c.EnvironmentID) relayenv.EnvContext {
+	h.t.Helper()
+	e := h.awaitEnvironment(envID)
+	require.Eventually(h.t, func() bool { return e.GetClient() != nil }, time.Second, time.Millisecond*5,
+		"timed out waiting for the environment's SDK client")
+	return e
+}
+
 func (h relayTestHelper) shouldNotHaveEnvironment(envID c.EnvironmentID, timeout time.Duration) {
 	h.t.Helper()
 	require.Eventually(h.t, func() bool {

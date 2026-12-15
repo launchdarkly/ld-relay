@@ -1,12 +1,15 @@
 package relay
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -280,6 +283,42 @@ func TestEndpointsEventProxyJSClient(t *testing.T) {
 				assert.Equal(t, "", event.authKey)
 			}
 		})
+
+		// A browser SDK that compresses its event payload sends Content-Encoding: gzip.
+		// That header is not CORS-safelisted, so the browser first sends a preflight that
+		// asks whether it may be sent. The preflight must be answered with the header in
+		// Access-Control-Allow-Headers, and the following request must be decompressed.
+		t.Run("preflight allows Content-Encoding", func(t *testing.T) {
+			headers := make(http.Header)
+			headers.Set("Origin", "http://example.com")
+			headers.Set("Access-Control-Request-Method", "POST")
+			headers.Set("Access-Control-Request-Headers", "content-encoding")
+			url := fmt.Sprintf("http://localhost/events/bulk/%s", envID)
+			r := st.BuildRequest("OPTIONS", url, nil, headers)
+
+			result, _ := st.DoRequest(r, p.relay)
+
+			if assert.Equal(t, http.StatusOK, result.StatusCode) {
+				allowed := result.Header.Get("Access-Control-Allow-Headers")
+				assert.True(t, headerListContains(allowed, "Content-Encoding"),
+					"Access-Control-Allow-Headers %q must include Content-Encoding", allowed)
+			}
+		})
+
+		t.Run("gzip-compressed body", func(t *testing.T) {
+			headers := make(http.Header)
+			headers.Set("Content-Encoding", "gzip")
+			headers.Set(events.EventSchemaHeader, strconv.Itoa(events.SummaryEventsSchemaVersion))
+			url := fmt.Sprintf("http://localhost/events/bulk/%s", envID)
+			r := st.BuildRequest("POST", url, gzipBytes(t, eventData), headers)
+
+			result, _ := st.DoRequest(r, p.relay)
+
+			if assert.Equal(t, http.StatusAccepted, result.StatusCode) {
+				event := p.requirePublishedEvent(t, eventData)
+				assert.Equal(t, fmt.Sprintf("/events/bulk/%s", envID), event.url)
+			}
+		})
 	})
 
 	t.Run("events disabled", func(t *testing.T) {
@@ -297,4 +336,30 @@ func TestEndpointsEventProxyJSClient(t *testing.T) {
 			}
 		})
 	})
+}
+
+// gzipBytes returns data compressed with gzip, for request bodies that use
+// Content-Encoding: gzip.
+func gzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	if _, err := w.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// headerListContains reports whether a comma-separated header list contains name,
+// ignoring case and surrounding whitespace.
+func headerListContains(list, name string) bool {
+	for _, h := range strings.Split(list, ",") {
+		if strings.EqualFold(strings.TrimSpace(h), name) {
+			return true
+		}
+	}
+	return false
 }

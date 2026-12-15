@@ -14,8 +14,9 @@ The Relay Proxy can export metrics via [OpenTelemetry Protocol (OTLP)](https://o
 | `launchdarkly.relay.events.received.size` | Counter | `By` | The cumulative number of event bytes received by the Relay Proxy (measured after decompression). |
 | `launchdarkly.relay.events.sent` | Counter | `{event}` | The cumulative number of events successfully sent to LaunchDarkly. |
 | `launchdarkly.relay.events.sent.size` | Counter | `By` | The cumulative bytes of event payloads successfully sent to LaunchDarkly. |
-| `launchdarkly.relay.events.failed` | Counter | `{event}` | The cumulative number of events that could not be delivered after all retries. |
+| `launchdarkly.relay.events.failed` | Counter | `{event}` | The cumulative number of events that could not be delivered after all retries. Events discarded during a cooldown window are not counted here; see `launchdarkly.relay.events.dropped_cooldown`. |
 | `launchdarkly.relay.events.dropped` | Counter | `{event}` | The cumulative number of events dropped due to capacity overflow. |
+| `launchdarkly.relay.events.dropped_cooldown` | Counter | `{event}` | The cumulative number of events discarded without a delivery attempt because event delivery was in a cooldown window after an unexpected failure, such as an invalid SDK key. The failure that opens a window is counted in `launchdarkly.relay.events.failed`. Reported only once an environment has discarded events. |
 | `launchdarkly.relay.events.pending` | Gauge | `{event}` | The current number of events buffered in the queue. |
 
 ### Initialization-delivery limiter metrics
@@ -240,7 +241,7 @@ with the OpenTelemetry `deployment.environment.name` attribute described under
 [Datadog](#datadog) below. The two are unrelated, and both can be set at once.
 
 The event delivery metrics (`launchdarkly.relay.events.sent`, `.sent.size`, `.failed`,
-`.dropped`, `.pending`) are recorded outside any request, so they carry only
+`.dropped`, `.dropped_cooldown`, `.pending`) are recorded outside any request, so they carry only
 `launchdarkly.environment.name`.
 
 Every measurement on `.failed` is a failure, so it always carries `error.type`. When the events
