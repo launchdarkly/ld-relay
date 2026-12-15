@@ -316,31 +316,38 @@ func (s *Session) handshake(
 		return wire.Welcome{}, fmt.Errorf("megastream: cannot send hello: %w", err)
 	}
 
-	reply, err := readFrame(ctx, socket, websocket.MessageText, handshakeTimeout)
-	if err != nil {
-		return wire.Welcome{}, err
-	}
-	answer, err := wire.DecodeHandshake(reply)
-	if err != nil {
-		return wire.Welcome{}, err
-	}
-	switch typed := answer.(type) {
-	case wire.Welcome:
-		if typed.Version != wire.ProtocolVersion {
-			return wire.Welcome{}, fmt.Errorf(
-				"megastream: server speaks protocol version %d, this relay speaks %d",
-				typed.Version, wire.ProtocolVersion)
+	// One deadline covers the whole wait for the welcome, so advisory errors cannot extend it.
+	readCtx, cancelRead := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancelRead()
+	for {
+		reply, err := readFrame(readCtx, socket, websocket.MessageText, 0)
+		if err != nil {
+			return wire.Welcome{}, err
 		}
-		return typed, nil
-	case wire.Goodbye:
-		s.applyGoodbye(typed, policy)
-		return wire.Welcome{}, fmt.Errorf("megastream: handshake refused: %s (%s)",
-			typed.Reason, typed.Code)
-	case wire.ErrorMessage:
-		return wire.Welcome{}, fmt.Errorf("megastream: handshake failed: %s (%s)",
-			typed.Message, typed.Code)
-	default:
-		return wire.Welcome{}, fmt.Errorf("megastream: unexpected handshake reply %T", answer)
+		answer, err := wire.DecodeHandshake(reply)
+		if err != nil {
+			return wire.Welcome{}, err
+		}
+		switch typed := answer.(type) {
+		case wire.Welcome:
+			if typed.Version != wire.ProtocolVersion {
+				return wire.Welcome{}, fmt.Errorf(
+					"megastream: server speaks protocol version %d, this relay speaks %d",
+					typed.Version, wire.ProtocolVersion)
+			}
+			return typed, nil
+		case wire.Goodbye:
+			s.applyGoodbye(typed, policy)
+			return wire.Welcome{}, fmt.Errorf("megastream: handshake refused: %s (%s)",
+				typed.Reason, typed.Code)
+		case wire.ErrorMessage:
+			// An error is advisory. Only a goodbye ends the session, so the relay keeps
+			// waiting for the welcome.
+			s.logger.Warn("MegaStream reported an error during the handshake",
+				"code", typed.Code, "message", typed.Message)
+		default:
+			return wire.Welcome{}, fmt.Errorf("megastream: unexpected handshake reply %T", answer)
+		}
 	}
 }
 

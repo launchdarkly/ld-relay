@@ -556,6 +556,30 @@ func TestARefusedHandshakeReportsWhyWithoutConnecting(t *testing.T) {
 	assert.Contains(t, failure.Err.Error(), wire.GoodbyeRootNotEnvironmentWide)
 }
 
+// An error before the welcome is advisory. Only a goodbye ends the session, so the relay
+// keeps waiting and connects when the welcome follows.
+func TestAnErrorBeforeTheWelcomeDoesNotEndTheHandshake(t *testing.T) {
+	streamURI, _ := startServer(t, func(c *serverConn) {
+		if _, err := c.readHello(); err != nil {
+			return
+		}
+		if c.writeJSON(wire.ErrorMessage{
+			T:       wire.TypeError,
+			Code:    wire.ErrorInternal,
+			Message: "a dependency is slow",
+		}) != nil {
+			return
+		}
+		if c.welcome() != nil {
+			return
+		}
+		c.wait()
+	})
+
+	session, _ := startSession(t, streamURI, Params{})
+	expect[Connected](t, session)
+}
+
 // A goodbye is forwarded, because a close can carry news the caller needs to act on, such as
 // the root credential having been revoked.
 func TestAGoodbyeReachesTheConsumer(t *testing.T) {
