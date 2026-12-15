@@ -27,6 +27,11 @@ import (
 const (
 	environmentsChecksumFileName = "checksum.md5"
 	maxDecompressedFileSize      = 1024 * 1024 * 200 // arbitrary 200MB limit to avoid decompression bombs
+
+	// Limits on the whole archive, so that a decompression bomb spread across many files cannot fill
+	// TMPDIR either. They are safety ceilings, not tuning controls, so they are not configurable.
+	maxDecompressedArchiveSize = 1024 * 1024 * 1024
+	maxArchiveEntryCount       = 10_000
 )
 
 // archiveReader is the low-level implementation of unarchiving a data file and reading the environments.
@@ -72,11 +77,22 @@ func getEnvIDFromMetadataFileName(filename string) config.EnvironmentID {
 //
 // It verifies the checksum, but does not try to read the individual environment data until you call
 // GetEnvironmentMetadata or GetEnvironmentSDKData.
+//
+// On success the caller owns the temporary directory and must call Close. On failure the directory has
+// already been removed.
 func newArchiveReader(filePath string) (*archiveReader, error) {
 	dirPath, err := os.MkdirTemp("", "ld-relay-")
 	if err != nil {
-		return nil, err // COVERAGE: can't cause this condition in unit tests (unexpected OS error)
+		return nil, err
 	}
+	succeeded := false
+	defer func() {
+		// The file monitor retries a failed load, so a directory left behind here would accumulate in
+		// TMPDIR for as long as the archive stays invalid.
+		if !succeeded {
+			_ = os.RemoveAll(dirPath)
+		}
+	}()
 	if err := readCompressedArchive(filePath, dirPath); err != nil {
 		if err := readUncompressedArchive(filePath, dirPath); err != nil {
 			return nil, err
@@ -94,6 +110,7 @@ func newArchiveReader(filePath string) (*archiveReader, error) {
 	if !bytes.Equal(expectedChecksum, actualChecksum) {
 		return nil, errChecksumDoesNotMatch(hex.EncodeToString(expectedChecksum), hex.EncodeToString(actualChecksum))
 	}
+	succeeded = true
 	return &archiveReader{
 		dirPath:        dirPath,
 		environmentIDs: envIDs,
@@ -196,7 +213,13 @@ func readUncompressedArchive(filePath, targetDir string) error {
 }
 
 func readTar(r io.Reader, targetDir string) error {
+	return readTarWithLimits(r, targetDir, maxDecompressedArchiveSize, maxArchiveEntryCount)
+}
+
+func readTarWithLimits(r io.Reader, targetDir string, maxArchiveSize int64, maxEntryCount int) error {
 	tr := tar.NewReader(r)
+	var archiveSize int64
+	entryCount := 0
 	for {
 		h, err := tr.Next()
 		if err != nil {
@@ -206,10 +229,21 @@ func readTar(r io.Reader, targetDir string) error {
 			return err
 		}
 
+		entryCount++
+		if entryCount > maxEntryCount {
+			return errArchiveHasTooManyEntries(maxEntryCount)
+		}
+
 		// In our archive format, there should be no subdirectories, just top-level files
 		if h.Typeflag != tar.TypeReg {
 			continue
 		}
+		// The tar reader yields exactly h.Size bytes for an entry, so the declared size can be checked
+		// before anything is written.
+		if h.Size > maxArchiveSize-archiveSize {
+			return errUncompressedArchiveTooBig(maxArchiveSize)
+		}
+		archiveSize += h.Size
 		outPath, err := securejoin.SecureJoin(targetDir, h.Name)
 		if err != nil {
 			return err // COVERAGE: can't cause this condition in unit tests
