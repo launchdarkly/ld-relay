@@ -134,7 +134,7 @@ func (c *serverConn) writeRaw(kind websocket.MessageType, frame []byte) error {
 func (c *serverConn) welcome() error {
 	return c.writeJSON(wire.Welcome{
 		Type: wire.TypeWelcome, Version: 1,
-		Capabilities:        []string{wire.CapabilityMsgpack, wire.CapabilityBatchRefs},
+		Capabilities:        []string{wire.CapabilityMsgpack},
 		HeartbeatIntervalMs: 0,
 		Base:                "payload-1",
 	})
@@ -236,7 +236,7 @@ func TestHelloCarriesTheRootTheScopesAndTheirStates(t *testing.T) {
 	})
 
 	session, _ := startSession(t, streamURI, Params{
-		Capabilities: []string{wire.CapabilityBatchRefs, wire.CapabilityZstd},
+		Capabilities: []string{wire.CapabilityZstd},
 		RelayVersion: "9.0.0-rc.7",
 		InstanceID:   "instance-abc",
 		Hello: func() (string, []wire.HelloScope) {
@@ -254,7 +254,7 @@ func TestHelloCarriesTheRootTheScopesAndTheirStates(t *testing.T) {
 	assert.Equal(t, "sdk-env", hello.Root)
 	assert.Equal(t, "9.0.0-rc.7", hello.RelayVersion)
 	assert.Equal(t, "instance-abc", hello.InstanceID)
-	assert.Equal(t, []string{wire.CapabilityBatchRefs, wire.CapabilityZstd}, hello.Capabilities)
+	assert.Equal(t, []string{wire.CapabilityZstd}, hello.Capabilities)
 	assert.Equal(t, []wire.HelloScope{
 		{Key: "sdk-env"},
 		{Key: "sdk-viewA", State: "sel-1"},
@@ -654,7 +654,7 @@ func TestAMismatchedProtocolVersionIsNotAnEstablishedSession(t *testing.T) {
 			return
 		}
 		_ = c.writeJSON(map[string]any{
-			"type": "welcome", "version": 2,
+			"t": "welcome", "version": 2,
 			"capabilities": []string{"msgpack"}, "heartbeatIntervalMs": 0, "base": "payload-1",
 		})
 		c.wait()

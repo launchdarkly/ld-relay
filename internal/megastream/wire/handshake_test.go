@@ -10,7 +10,7 @@ import (
 
 func TestEncodeHelloFillsTypeAndVersion(t *testing.T) {
 	frame, err := EncodeHello(Hello{
-		Capabilities: []string{CapabilityBatchRefs, CapabilityZstd},
+		Capabilities: []string{CapabilityZstd},
 		Root:         "sdk-env",
 		Scopes:       []HelloScope{{Key: "sdk-env"}, {Key: "sdk-viewA", State: "sel-1"}},
 		InstanceID:   "instance-1",
@@ -19,7 +19,8 @@ func TestEncodeHelloFillsTypeAndVersion(t *testing.T) {
 
 	var decoded map[string]any
 	require.NoError(t, json.Unmarshal(frame, &decoded))
-	assert.Equal(t, "hello", decoded["type"])
+	assert.Equal(t, "hello", decoded["t"])
+	assert.NotContains(t, decoded, "type")
 	assert.Equal(t, float64(1), decoded["version"])
 	assert.Equal(t, "sdk-env", decoded["root"])
 	assert.Equal(t, "instance-1", decoded["instanceId"])
@@ -53,18 +54,17 @@ func TestEncodeHelloOmitsUnsetOptionalFields(t *testing.T) {
 	assert.NotContains(t, scopes[0], "state")
 }
 
-// The handshake deliberately spells the field two ways: Welcome uses "type", while Goodbye
-// and ErrorMessage keep the envelope's "t" because they travel both framings.
-func TestDecodeHandshakeReadsBothTypeFieldSpellings(t *testing.T) {
+// Every handshake message names its type in "t".
+func TestDecodeHandshakeReadsEachHandshakeMessage(t *testing.T) {
 	welcome, err := DecodeHandshake([]byte(
-		`{"type":"welcome","version":1,"capabilities":["msgpack","batch-refs"],` +
+		`{"t":"welcome","version":1,"capabilities":["msgpack"],` +
 			`"heartbeatIntervalMs":15000,"base":"payload-1","maxScopes":50}`))
 	require.NoError(t, err)
 	require.IsType(t, Welcome{}, welcome)
 	assert.Equal(t, Welcome{
 		Type:                "welcome",
 		Version:             1,
-		Capabilities:        []string{CapabilityMsgpack, CapabilityBatchRefs},
+		Capabilities:        []string{CapabilityMsgpack},
 		HeartbeatIntervalMs: 15000,
 		Base:                "payload-1",
 		MaxScopes:           50,
@@ -95,7 +95,7 @@ func TestDecodeHandshakeReadsBothTypeFieldSpellings(t *testing.T) {
 // of zero, so the zero value is unambiguous.
 func TestDecodeHandshakeAbsentMaxScopesIsZero(t *testing.T) {
 	welcome, err := DecodeHandshake([]byte(
-		`{"type":"welcome","version":1,"capabilities":["msgpack"],` +
+		`{"t":"welcome","version":1,"capabilities":["msgpack"],` +
 			`"heartbeatIntervalMs":15000,"base":"payload-1"}`))
 	require.NoError(t, err)
 	assert.Zero(t, welcome.(Welcome).MaxScopes)
@@ -103,8 +103,9 @@ func TestDecodeHandshakeAbsentMaxScopesIsZero(t *testing.T) {
 
 func TestDecodeHandshakeRejectsUnusableFrames(t *testing.T) {
 	for name, frame := range map[string]string{
-		"malformed json":     `{"type":`,
+		"malformed json":     `{"t":`,
 		"no message type":    `{"version":1}`,
+		"type in place of t": `{"type":"welcome","version":1}`,
 		"unexpected message": `{"t":"heartbeat"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
