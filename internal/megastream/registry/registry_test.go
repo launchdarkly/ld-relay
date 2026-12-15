@@ -641,6 +641,21 @@ func TestHelloHonorsTheAdvertisedScopeBound(t *testing.T) {
 	assert.Equal(t, Unregistered, f.state("sdk-b"), "a credential the bound leaves out is not presented")
 }
 
+// Each welcome replaces the advertised bound. A welcome without one removes it, so the
+// credentials that an earlier bound left out register on the new session.
+func TestAWelcomeWithoutABoundRemovesTheBound(t *testing.T) {
+	f := newFixture(t)
+	f.registry.SetDesired("sdk-env", want("sdk-a"))
+	f.connect(wire.Welcome{MaxScopes: 1})
+	f.deliver(session.Disconnected{})
+
+	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b"))
+	_, scopes := f.hello()
+	assert.Equal(t, []wire.HelloScope{{Key: "sdk-a"}}, scopes, "the hello still uses the last bound")
+	f.deliver(session.Connected{Welcome: wire.Welcome{}})
+	assert.Equal(t, added("sdk-b"), f.reconcile())
+}
+
 // A registration on the live session respects the bound too. A withdrawal frees its slot in
 // the same reconcile: the server processes the relay's messages in order, so it sees the
 // removal before the registration that takes the slot.

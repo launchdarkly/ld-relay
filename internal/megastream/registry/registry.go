@@ -75,9 +75,9 @@ type Registry struct {
 	// session, so a revocation applies to this credential and not to a root that
 	// configuration set later.
 	sessionRoot string
-	// maxScopes is the bound the server advertised on an earlier session, or zero for none.
-	// It is remembered across connections, because the protocol expects a relay to cap what
-	// it presents rather than discover the limit one rejection at a time.
+	// maxScopes is the bound the latest welcome advertised, or zero for none. The next hello
+	// uses it, because the protocol expects a relay to cap what it presents rather than
+	// discover the limit one rejection at a time.
 	maxScopes int
 	// connected records whether the session has an established connection.
 	connected bool
@@ -300,9 +300,9 @@ func (r *Registry) Apply(msg any) {
 
 func (r *Registry) onConnectedLocked(connected session.Connected) {
 	r.connected = true
-	if connected.Welcome.MaxScopes > 0 {
-		r.maxScopes = connected.Welcome.MaxScopes
-	}
+	// Each welcome replaces the bound. A welcome without one advertises no bound, so a limit
+	// that the server has raised or removed does not keep credentials unregistered.
+	r.maxScopes = connected.Welcome.MaxScopes
 }
 
 func (r *Registry) onDisconnectedLocked() {
