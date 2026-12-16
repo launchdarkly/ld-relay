@@ -3,8 +3,8 @@ package wire
 // ProtocolVersion is the MegaStream protocol version this relay speaks.
 const ProtocolVersion = 1
 
-// Message type identifiers. The handshake messages spell the field out as "type"; every
-// envelope after the handshake uses the compact "t". See handshake.go for that split.
+// Message type identifiers. Every message carries its type in "t", the JSON handshake
+// included.
 const (
 	TypeHello              = "hello"
 	TypeWelcome            = "welcome"
@@ -26,9 +26,8 @@ const (
 // Capabilities the relay can negotiate. The server replies with the intersection of both
 // sides' lists. MessagePack is implicitly required, so the relay may omit it when offering.
 const (
-	CapabilityMsgpack   = "msgpack"
-	CapabilityBatchRefs = "batch-refs"
-	CapabilityZstd      = "zstd"
+	CapabilityMsgpack = "msgpack"
+	CapabilityZstd    = "zstd"
 )
 
 // Transfer intents a server-intent can carry.
@@ -81,7 +80,7 @@ const (
 //
 // This message is JSON in a text frame.
 type Hello struct {
-	Type         string       `json:"type"`
+	Type         string       `json:"t"`
 	Version      int          `json:"version"`
 	RelayVersion string       `json:"relayVersion,omitempty"`
 	Capabilities []string     `json:"capabilities"`
@@ -104,7 +103,7 @@ type HelloScope struct {
 //
 // This message is JSON in a text frame.
 type Welcome struct {
-	Type                string   `json:"type"`
+	Type                string   `json:"t"`
 	Version             int      `json:"version"`
 	Capabilities        []string `json:"capabilities"`
 	HeartbeatIntervalMs int      `json:"heartbeatIntervalMs"`
@@ -197,8 +196,8 @@ type ObjectRef struct {
 	Key  string `msgpack:"key"`
 }
 
-// RefBatch carries several membership changes for one scope. The server sends it only when
-// both sides negotiated the batch-refs capability.
+// RefBatch carries several membership changes for one scope. Each entry has the same effect
+// as the matching Ref or RefDelete.
 type RefBatch struct {
 	T       string      `msgpack:"t"`
 	Scope   string      `msgpack:"scope"`

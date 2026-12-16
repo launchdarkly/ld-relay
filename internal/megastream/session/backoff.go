@@ -94,11 +94,17 @@ func (p *reconnectPolicy) healthy() {
 func (p *reconnectPolicy) next() (time.Duration, bool) {
 	engaged := p.strategy.OnFailure(p.class)
 	delay := p.strategy.NextWait()
-	if delay < p.floor {
-		// The strategy's jitter shortens a delay, and an advised delay is a minimum, so
-		// jitter here lengthens it instead. Without jitter, a fleet the server closed at
-		// once would come back at once.
-		delay = withJitter(p.floor)
+	floor := p.floor
+	if p.strategy.InExtendedRegime() && floor < retryExtendedInitialDelay {
+		// The extended schedule never starts below its initial delay. The strategy's jitter
+		// can take the first extended delay below it, so that delay is a floor too.
+		floor = retryExtendedInitialDelay
+	}
+	if delay < floor {
+		// The strategy's jitter shortens a delay, and a floor is a minimum, so jitter here
+		// lengthens it instead. Without jitter, a fleet the server closed at once would come
+		// back at once.
+		delay = withJitter(floor)
 	}
 	p.class = retry.Normal
 	p.floor = 0
