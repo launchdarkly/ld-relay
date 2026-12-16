@@ -421,7 +421,11 @@ func TestHTTPEventPublisherErrorRetry(t *testing.T) {
 	})
 }
 
-func TestHTTPEventPublisherUnrecoverableError(t *testing.T) {
+// On an unexpected (for example 401) response the publisher now enters a bounded cooldown window
+// rather than disabling delivery permanently; while the window is open, further flushes are
+// discarded with no delivery attempt. Resumption after the window elapses is covered by the
+// cooldown-specific tests in event_publisher_cooldown_test.go.
+func TestHTTPEventPublisherStopsDeliveringDuringCooldown(t *testing.T) {
 	mockLog := ldlogtest.NewMockLog()
 	defer mockLog.DumpIfTestFailed(t)
 	handler, requestsCh := httphelpers.RecordingHandler(httphelpers.HandlerWithStatus(401))
@@ -439,7 +443,9 @@ func TestHTTPEventPublisherUnrecoverableError(t *testing.T) {
 	})
 }
 
-func TestHTTPEventPublisherUnrecoverableErrorDoesNotBlockFutureProcessing(t *testing.T) {
+// While event delivery is cooling down, the publisher must keep draining its input queue and never
+// block the producer, even past capacity; in-window events are discarded rather than delivered.
+func TestHTTPEventPublisherCooldownDoesNotBlockProcessing(t *testing.T) {
 	mockLog := ldlogtest.NewMockLog()
 	defer mockLog.DumpIfTestFailed(t)
 	handler, requestsCh := httphelpers.RecordingHandler(httphelpers.HandlerWithStatus(401))
