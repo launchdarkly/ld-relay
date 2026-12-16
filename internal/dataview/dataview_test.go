@@ -101,6 +101,22 @@ func TestModelObjectSerializesTheModel(t *testing.T) {
 	assert.Same(t, &flag, model)
 }
 
+func TestWriteJSONWritesTheSameJSONAsBytes(t *testing.T) {
+	flag, segment := testFlag, testSegment
+	for name, object := range map[string]Object{
+		"source JSON":   NewJSONObject(KindFlag, flagJSON(testFlag)),
+		"flag model":    mustModelObject(t, &flag),
+		"segment model": mustModelObject(t, &segment),
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := jwriter.NewWriter()
+			WriteJSON(&w, object)
+			require.NoError(t, w.Error())
+			assert.Equal(t, string(object.Bytes()), string(w.Bytes()))
+		})
+	}
+}
+
 func TestItemReturnsItsModelByKind(t *testing.T) {
 	flag, segment := testFlag, testSegment
 	flagItem := Item{Kind: KindFlag, Key: flag.Key, Object: mustModelObject(t, &flag)}

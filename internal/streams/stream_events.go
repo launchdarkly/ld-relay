@@ -69,7 +69,7 @@ func makePutObjectEvent(item dataview.Item) eventsource.Event {
 	obj.Name("version").Int(item.Version)
 	obj.Name("kind").String(string(item.Kind))
 	obj.Name("key").String(item.Key)
-	obj.Name("object").Raw(item.Object.Bytes())
+	dataview.WriteJSON(obj.Name("object"), item.Object)
 	obj.End()
 	return fdv2Event{name: subsystems.EventPutObject, data: string(w.Bytes())}
 }
@@ -201,7 +201,7 @@ func writeItems(w *jwriter.Writer, items []dataview.Item, kind dataview.Kind) {
 	obj := w.Object()
 	for _, item := range items {
 		if item.Kind == kind {
-			obj.Name(item.Key).Raw(item.Object.Bytes())
+			dataview.WriteJSON(obj.Name(item.Key), item.Object)
 		}
 	}
 	obj.End()
@@ -215,7 +215,7 @@ func makePatchEvent(item dataview.Item, oldStylePath bool) eventsource.Event {
 			w := jwriter.NewWriter()
 			obj := w.Object()
 			obj.Name("path").String(path)
-			obj.Name("data").Raw(item.Object.Bytes())
+			dataview.WriteJSON(obj.Name("data"), item.Object)
 			obj.End()
 			return string(w.Bytes())
 		}),

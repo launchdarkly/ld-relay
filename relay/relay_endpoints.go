@@ -315,7 +315,8 @@ func buildServerSidePollPayload(
 		})
 		for _, items := range [][]dataview.Item{snapshot.Flags, snapshot.Segments} {
 			for _, item := range items {
-				payloadWriter.beginPutObject(item.Version, subsystems.ObjectKind(item.Kind), item.Key).Raw(item.Object.Bytes())
+				objectWriter := payloadWriter.beginPutObject(item.Version, subsystems.ObjectKind(item.Kind), item.Key)
+				dataview.WriteJSON(objectWriter, item.Object)
 				payloadWriter.endPutObject()
 			}
 		}
@@ -884,11 +885,11 @@ func formatEtag(etagValue string) string {
 }
 
 // writeItemsAsMap writes the items as a JSON object keyed by item key. Each value is the item's
-// JSON as the view holds it, so nothing is parsed or encoded again.
+// JSON, written directly into w (see dataview.WriteJSON).
 func writeItemsAsMap(w *jwriter.Writer, items []dataview.Item) {
 	obj := w.Object()
 	for _, item := range items {
-		obj.Name(item.Key).Raw(item.Object.Bytes())
+		dataview.WriteJSON(obj.Name(item.Key), item.Object)
 	}
 	obj.End()
 }

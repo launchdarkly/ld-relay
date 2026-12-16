@@ -44,9 +44,21 @@ func (o *jsonObject) Item() (any, error) {
 	return o.parsed, o.err
 }
 
-// newModelObject returns an Object for a model that is already parsed. It serializes the model
-// when a caller first asks for the JSON, and keeps the result. The boolean is false if the model
-// is not an *ldmodel.FeatureFlag or an *ldmodel.Segment.
+// WriteJSON writes the JSON of the object to w. The JSON is the same as Bytes returns. A model
+// object encodes its model directly into w and keeps no copy. Thus a payload of many objects
+// costs one copy of the JSON, not one more buffer for each object.
+func WriteJSON(w *jwriter.Writer, object Object) {
+	if model, ok := object.(*modelObject); ok {
+		model.encode(w)
+		return
+	}
+	w.Raw(object.Bytes())
+}
+
+// newModelObject returns an Object for a model that is already parsed. Bytes serializes the
+// model when a caller first asks for the JSON, and keeps the result. WriteJSON encodes the model
+// each time and keeps nothing. The boolean is false if the model is not an *ldmodel.FeatureFlag
+// or an *ldmodel.Segment.
 func newModelObject(model any) (Object, bool) {
 	var encode func(w *jwriter.Writer)
 	switch typed := model.(type) {
