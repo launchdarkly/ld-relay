@@ -25,12 +25,10 @@ type sent struct {
 	key string
 }
 
-// fakeSender records what the registry sends, and fails a send when told to. A test can
-// set during to act while a send is in progress, when the registry does not hold its lock.
+// fakeSender records what the registry sends, and fails a send when told to.
 type fakeSender struct {
-	sent   []sent
-	err    error
-	during func(sent)
+	sent []sent
+	err  error
 }
 
 func (f *fakeSender) Register(_ context.Context, key string) error {
@@ -43,9 +41,6 @@ func (f *fakeSender) Deregister(_ context.Context, key string) error {
 
 func (f *fakeSender) record(s sent) error {
 	f.sent = append(f.sent, s)
-	if f.during != nil {
-		f.during(s)
-	}
 	return f.err
 }
 
@@ -63,38 +58,74 @@ type fixture struct {
 	objects  *store.Store
 	registry *Registry
 	sender   *fakeSender
+	refusals *refusalRecorder
+}
+
+// refusalRecorder is a log handler that records each message the store refused. A message
+// that the store refuses is a fault in the test's input, so the fixture fails the test.
+type refusalRecorder struct {
+	refused []string
+}
+
+func (h *refusalRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *refusalRecorder) Handle(_ context.Context, record slog.Record) error {
+	if record.Message == "the MegaStream store refused a message" {
+		h.refused = append(h.refused, record.Message)
+	}
+	return nil
+}
+
+func (h *refusalRecorder) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *refusalRecorder) WithGroup(string) slog.Handler { return h }
+
+func (h *refusalRecorder) take() []string {
+	out := h.refused
+	h.refused = nil
+	return out
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	f := &fixture{
-		t:       t,
-		now:     time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC),
-		objects: store.New(logger),
-		sender:  &fakeSender{},
+		t:        t,
+		now:      time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC),
+		objects:  store.New(logger),
+		sender:   &fakeSender{},
+		refusals: &refusalRecorder{},
 	}
-	f.registry = New(logger, f.objects,
+	f.registry = New(slog.New(f.refusals), f.objects,
 		WithClock(func() time.Time { return f.now }),
 		WithRetryOptions(retry.WithJitter(func(time.Duration) time.Duration { return 0 })))
 	return f
 }
 
-// deliver applies messages the way the registry's owner does: it drops what the registry does
-// not admit, then applies the rest to the store first and the registry second.
+// The fixture's methods each do what one pass of Run does for one input: take the input, and
+// publish the snapshot that Servable and Statuses read. Only reconcile also reconciles, so a
+// test sees each send that an input causes.
+
+// deliver gives messages to the registry the way Run does.
 func (f *fixture) deliver(msgs ...any) {
 	f.t.Helper()
-	for i, msg := range msgs {
-		if !f.registry.Admits(msg) {
-			continue
-		}
-		require.NoError(f.t, f.objects.Apply(msg), "message %d (%T)", i, msg)
-		f.registry.Apply(msg)
+	for _, msg := range msgs {
+		f.registry.deliver(msg)
 	}
+	f.registry.publish()
+	require.Empty(f.t, f.refusals.take(), "the store refused a message")
+}
+
+// setDesired posts a configuration and lets the loop take it.
+func (f *fixture) setDesired(root string, wanted []Desired) {
+	f.registry.SetDesired(root, wanted)
+	f.registry.takeDesired()
+	f.registry.publish()
 }
 
 func (f *fixture) reconcile() []sent {
-	f.registry.Reconcile(context.Background(), f.sender)
+	f.registry.reconcile(context.Background(), f.sender)
+	f.registry.publish()
 	return f.sender.take()
 }
 
@@ -195,7 +226,7 @@ func removed(keys ...string) []sent {
 // may offer. The root is not a scope unless configuration also wants it as one.
 func TestHelloPresentsEveryWantedCredentialWithItsSelector(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA", "mob-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA", "mob-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-viewA", "sel-1")
 	f.deliver(session.Disconnected{})
@@ -212,7 +243,7 @@ func TestHelloPresentsEveryWantedCredentialWithItsSelector(t *testing.T) {
 // the presentation back, so the next attempt presents the credential again.
 func TestAHelloPresentsWhatItNamesUntilItsAttemptFails(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 
 	f.hello()
 	assert.Equal(t, Presented, f.state("sdk-viewA"))
@@ -228,12 +259,12 @@ func TestAHelloPresentsWhatItNamesUntilItsAttemptFails(t *testing.T) {
 // registered credentials only in the handshake.
 func TestACredentialAddedMidSessionIsRegistered(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-viewA", "sel-1")
 	assert.Empty(t, f.reconcile())
 
-	f.registry.SetDesired("sdk-env", want("sdk-viewA", "mob-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA", "mob-viewA"))
 	assert.Equal(t, added("mob-viewA"), f.reconcile())
 	assert.Equal(t, Presented, f.state("mob-viewA"))
 	assert.Empty(t, f.reconcile(), "a credential awaiting its answer is not registered again")
@@ -246,12 +277,12 @@ func TestACredentialAddedMidSessionIsRegistered(t *testing.T) {
 // Nothing is sent while disconnected. The next handshake carries the whole desired set.
 func TestNothingIsSentWhileDisconnected(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	assert.Empty(t, f.reconcile())
 
 	f.connect(wire.Welcome{})
 	f.deliver(session.Disconnected{})
-	f.registry.SetDesired("sdk-env", want("sdk-viewA", "mob-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA", "mob-viewA"))
 	assert.Empty(t, f.reconcile())
 
 	scopes := f.connect(wire.Welcome{})
@@ -261,11 +292,11 @@ func TestNothingIsSentWhileDisconnected(t *testing.T) {
 // A send that fails is retried by the next reconcile, without any recovery of its own.
 func TestAFailedRegistrationIsRetried(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-viewA", "sel-1")
 
-	f.registry.SetDesired("sdk-env", want("sdk-viewA", "mob-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA", "mob-viewA"))
 	f.sender.err = errors.New("write failed")
 	assert.Equal(t, added("mob-viewA"), f.reconcile())
 	assert.Equal(t, Unregistered, f.state("mob-viewA"))
@@ -279,12 +310,12 @@ func TestAFailedRegistrationIsRetried(t *testing.T) {
 // membership and selector with it.
 func TestACredentialNoLongerWantedIsWithdrawn(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA", "mob-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA", "mob-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-viewA", "sel-1")
 	f.hydrate("mob-viewA", "sel-2")
 
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	_, servable := f.registry.Servable("mob-viewA")
 	assert.False(t, servable, "a credential stops being served once it is not wanted")
 
@@ -298,10 +329,10 @@ func TestACredentialNoLongerWantedIsWithdrawn(t *testing.T) {
 // race the answer, and a stale answer could then be applied to a later registration.
 func TestAWithdrawalWaitsForTheAnswer(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 
-	f.registry.SetDesired("sdk-env", nil)
+	f.setDesired("sdk-env", nil)
 	assert.Empty(t, f.reconcile(), "the presentation is unanswered")
 
 	f.deliver(intent("sdk-viewA", false))
@@ -312,12 +343,12 @@ func TestAWithdrawalWaitsForTheAnswer(t *testing.T) {
 // A credential that is not on the wire needs no withdrawal.
 func TestACredentialOffTheWireIsForgottenWithoutASend(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-viewA", "sel-1")
 	f.deliver(session.Disconnected{})
 
-	f.registry.SetDesired("sdk-env", nil)
+	f.setDesired("sdk-env", nil)
 	assert.Empty(t, f.reconcile())
 	assert.False(t, f.known("sdk-viewA"))
 	assert.NotContains(t, f.objects.Scopes(), "sdk-viewA")
@@ -326,11 +357,11 @@ func TestACredentialOffTheWireIsForgottenWithoutASend(t *testing.T) {
 // A failed withdrawal is retried, and the credential is forgotten only once it is sent.
 func TestAFailedWithdrawalIsRetried(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-viewA", "sel-1")
 
-	f.registry.SetDesired("sdk-env", nil)
+	f.setDesired("sdk-env", nil)
 	f.sender.err = errors.New("write failed")
 	assert.Equal(t, removed("sdk-viewA"), f.reconcile())
 	assert.True(t, f.known("sdk-viewA"))
@@ -343,7 +374,7 @@ func TestAFailedWithdrawalIsRetried(t *testing.T) {
 // A deprecated credential is withdrawn when its expiry passes, whatever the message order.
 func TestAnExpiredCredentialIsWithdrawn(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", []Desired{
+	f.setDesired("sdk-env", []Desired{
 		{Key: "sdk-new"},
 		{Key: "sdk-old", Expires: f.now.Add(time.Hour)},
 	})
@@ -363,7 +394,7 @@ func TestAnExpiredCredentialIsWithdrawn(t *testing.T) {
 // the credential stops being served, and it is presented again after the extended backoff.
 func TestARejectedCredentialIsDiscardedAndRetriedSlowly(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.deliver(intent("sdk-viewA", true), wire.Ref{
 		T: wire.TypeRef, Scope: "sdk-viewA", Kind: store.KindFlag, Key: "f1",
@@ -394,7 +425,7 @@ func TestARejectedCredentialIsDiscardedAndRetriedSlowly(t *testing.T) {
 // selector, so the next registration is a full transfer. An outage is retried quickly.
 func TestARefusedCredentialKeepsServingAndIsRetried(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.deliver(intent("sdk-viewA", true), wire.Ref{
 		T: wire.TypeRef, Scope: "sdk-viewA", Kind: store.KindFlag, Key: "f1",
@@ -424,11 +455,11 @@ func TestARefusedCredentialKeepsServingAndIsRetried(t *testing.T) {
 // membership.
 func TestARefusedCredentialNoLongerWantedIsWithdrawn(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.deliver(scopeError("sdk-viewA", wire.ErrorScopeRateLimit))
 
-	f.registry.SetDesired("sdk-env", nil)
+	f.setDesired("sdk-env", nil)
 	assert.Equal(t, removed("sdk-viewA"), f.reconcile())
 	assert.False(t, f.known("sdk-viewA"))
 }
@@ -437,7 +468,7 @@ func TestARefusedCredentialNoLongerWantedIsWithdrawn(t *testing.T) {
 // over-evict.
 func TestAnUnrecognizedScopeErrorChangesNothing(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-viewA", "sel-1")
 
@@ -453,7 +484,7 @@ func TestAnErrorWithNoDefinedEffectAnswersAPresentation(t *testing.T) {
 	for _, code := range []string{wire.ErrorInternal, "some-future-code"} {
 		t.Run(code, func(t *testing.T) {
 			f := newFixture(t)
-			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.setDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 
 			f.deliver(scopeError("sdk-viewA", code))
@@ -471,7 +502,7 @@ func TestOnlyAFullTransferFollowsAnErrorThatAnsweredAPresentation(t *testing.T) 
 	for _, code := range []string{wire.ErrorVerificationUnavailable, wire.ErrorInvalidKey} {
 		t.Run(code, func(t *testing.T) {
 			f := newFixture(t)
-			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.setDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 			f.deliver(scopeError("sdk-viewA", code))
 			before := f.state("sdk-viewA")
@@ -496,22 +527,22 @@ func TestOnlyAFullTransferFollowsAnErrorThatAnsweredAPresentation(t *testing.T) 
 func TestADroppedRejectedCredentialIsWithdrawn(t *testing.T) {
 	t.Run("connected", func(t *testing.T) {
 		f := newFixture(t)
-		f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+		f.setDesired("sdk-env", want("sdk-viewA"))
 		f.connect(wire.Welcome{})
 		f.deliver(scopeError("sdk-viewA", wire.ErrorInvalidKey))
 
-		f.registry.SetDesired("sdk-env", nil)
+		f.setDesired("sdk-env", nil)
 		assert.Equal(t, removed("sdk-viewA"), f.reconcile())
 		assert.False(t, f.known("sdk-viewA"))
 	})
 
 	t.Run("disconnected", func(t *testing.T) {
 		f := newFixture(t)
-		f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+		f.setDesired("sdk-env", want("sdk-viewA"))
 		f.connect(wire.Welcome{})
 		f.deliver(scopeError("sdk-viewA", wire.ErrorInvalidKey), session.Disconnected{})
 
-		f.registry.SetDesired("sdk-env", nil)
+		f.setDesired("sdk-env", nil)
 		assert.Empty(t, f.reconcile())
 		assert.False(t, f.known("sdk-viewA"))
 	})
@@ -522,12 +553,12 @@ func TestADroppedRejectedCredentialIsWithdrawn(t *testing.T) {
 // scope-limit, which keeps the bound. The registry then agrees with the server.
 func TestTheServerKeepsTheBoundAfterAStaleError(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-a"))
+	f.setDesired("sdk-env", want("sdk-a"))
 	f.connect(wire.Welcome{MaxScopes: 2})
 	f.hydrate("sdk-a", "sel-a")
-	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b"))
+	f.setDesired("sdk-env", want("sdk-a", "sdk-b"))
 	assert.Equal(t, added("sdk-b"), f.reconcile())
-	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b", "sdk-c"))
+	f.setDesired("sdk-env", want("sdk-a", "sdk-b", "sdk-c"))
 	assert.Empty(t, f.reconcile(), "the bound is full")
 
 	f.deliver(scopeError("sdk-b", wire.ErrorInvalidKey))
@@ -545,14 +576,15 @@ func TestTheServerKeepsTheBoundAfterAStaleError(t *testing.T) {
 // A scope-tagged message for a credential that is not presented is ignored.
 func TestMessagesForACredentialNotPresentedAreIgnored(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-viewA", "sel-1")
 	f.deliver(session.Disconnected{})
 
-	f.registry.Apply(intent("sdk-viewA", false))
-	f.registry.Apply(cursor("sdk-viewA", "sel-2"))
-	f.registry.Apply(scopeError("sdk-viewA", wire.ErrorInvalidKey))
+	f.registry.apply(intent("sdk-viewA", false))
+	f.registry.apply(cursor("sdk-viewA", "sel-2"))
+	f.registry.apply(scopeError("sdk-viewA", wire.ErrorInvalidKey))
+	f.registry.publish()
 	assert.Equal(t, Unregistered, f.state("sdk-viewA"))
 	_, servable := f.registry.Servable("sdk-viewA")
 	assert.True(t, servable)
@@ -561,7 +593,7 @@ func TestMessagesForACredentialNotPresentedAreIgnored(t *testing.T) {
 // A disconnect is bounded staleness, so a served credential stays served through it.
 func TestADisconnectKeepsServability(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", []Desired{{Key: "mob-viewA", Kind: KindMobile}})
+	f.setDesired("sdk-env", []Desired{{Key: "mob-viewA", Kind: KindMobile}})
 	f.connect(wire.Welcome{})
 	_, servable := f.registry.Servable("mob-viewA")
 	assert.False(t, servable, "nothing is served before the first cursor")
@@ -576,7 +608,7 @@ func TestADisconnectKeepsServability(t *testing.T) {
 // The root's revocation is the destruction signal for the scope that shares its credential.
 func TestTheRootsRevocationDestroysItsScope(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-env", "sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-env", "sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-env", "sel-1")
 	f.hydrate("sdk-viewA", "sel-2")
@@ -594,12 +626,12 @@ func TestTheRootsRevocationDestroysItsScope(t *testing.T) {
 // even after configuration has moved to a new root, as in a key rotation.
 func TestTheRootsRevocationAppliesToTheRootTheHelloNamed(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-old", want("sdk-old", "sdk-new"))
+	f.setDesired("sdk-old", want("sdk-old", "sdk-new"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-old", "sel-1")
 	f.hydrate("sdk-new", "sel-2")
 
-	f.registry.SetDesired("sdk-new", []Desired{{Key: "sdk-old", Expires: f.now.Add(time.Minute)}, {Key: "sdk-new"}})
+	f.setDesired("sdk-new", []Desired{{Key: "sdk-old", Expires: f.now.Add(time.Minute)}, {Key: "sdk-new"}})
 	f.deliver(wire.Goodbye{T: wire.TypeGoodbye, Code: wire.GoodbyeRootRevoked})
 	assert.Equal(t, Rejected, f.state("sdk-old"))
 	assert.Equal(t, Synced, f.state("sdk-new"))
@@ -612,12 +644,12 @@ func TestTheRootsRevocationAppliesToTheRootTheHelloNamed(t *testing.T) {
 // credential that was never served takes the slot, and the served one stays frozen.
 func TestARefusedServedCredentialKeepsItsSlot(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-a"))
+	f.setDesired("sdk-env", want("sdk-a"))
 	f.connect(wire.Welcome{MaxScopes: 1})
 	f.hydrate("sdk-a", "sel-1")
 	f.deliver(session.Disconnected{})
 
-	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b"))
+	f.setDesired("sdk-env", want("sdk-a", "sdk-b"))
 	assert.Equal(t, []wire.HelloScope{{Key: "sdk-a", State: "sel-1"}}, f.connect(wire.Welcome{MaxScopes: 1}))
 	f.deliver(scopeError("sdk-a", wire.ErrorVerificationUnavailable))
 	assert.Empty(t, f.reconcile(), "the refused credential keeps its slot")
@@ -630,12 +662,12 @@ func TestARefusedServedCredentialKeepsItsSlot(t *testing.T) {
 // served first, then the rest in key order, so the choice is stable across connections.
 func TestHelloHonorsTheAdvertisedScopeBound(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-c"))
+	f.setDesired("sdk-env", want("sdk-c"))
 	f.connect(wire.Welcome{MaxScopes: 2})
 	f.hydrate("sdk-c", "sel-1")
 	f.deliver(session.Disconnected{})
 
-	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b", "sdk-c"))
+	f.setDesired("sdk-env", want("sdk-a", "sdk-b", "sdk-c"))
 	_, scopes := f.hello()
 	assert.Equal(t, []wire.HelloScope{{Key: "sdk-c", State: "sel-1"}, {Key: "sdk-a"}}, scopes)
 	assert.Equal(t, Unregistered, f.state("sdk-b"), "a credential the bound leaves out is not presented")
@@ -645,11 +677,11 @@ func TestHelloHonorsTheAdvertisedScopeBound(t *testing.T) {
 // credentials that an earlier bound left out register on the new session.
 func TestAWelcomeWithoutABoundRemovesTheBound(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-a"))
+	f.setDesired("sdk-env", want("sdk-a"))
 	f.connect(wire.Welcome{MaxScopes: 1})
 	f.deliver(session.Disconnected{})
 
-	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b"))
+	f.setDesired("sdk-env", want("sdk-a", "sdk-b"))
 	_, scopes := f.hello()
 	assert.Equal(t, []wire.HelloScope{{Key: "sdk-a"}}, scopes, "the hello still uses the last bound")
 	f.deliver(session.Connected{Welcome: wire.Welcome{}})
@@ -661,15 +693,15 @@ func TestAWelcomeWithoutABoundRemovesTheBound(t *testing.T) {
 // removal before the registration that takes the slot.
 func TestRegistrationsRespectTheScopeBound(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-a"))
+	f.setDesired("sdk-env", want("sdk-a"))
 	f.connect(wire.Welcome{MaxScopes: 2})
 	f.hydrate("sdk-a", "sel-1")
 
-	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b", "sdk-c"))
+	f.setDesired("sdk-env", want("sdk-a", "sdk-b", "sdk-c"))
 	assert.Equal(t, added("sdk-b"), f.reconcile())
 	assert.Empty(t, f.reconcile(), "the bound is full")
 
-	f.registry.SetDesired("sdk-env", want("sdk-b", "sdk-c"))
+	f.setDesired("sdk-env", want("sdk-b", "sdk-c"))
 	f.hydrate("sdk-b", "sel-2")
 	assert.Equal(t, append(removed("sdk-a"), added("sdk-c")...), f.reconcile())
 }
@@ -680,7 +712,7 @@ func TestRegistrationsRespectTheScopeBound(t *testing.T) {
 // the server answers.
 func TestACredentialDroppedBeforeItsConnectionIsAppliedIsWithdrawn(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-viewA", "sel-1")
 	f.deliver(session.Disconnected{})
@@ -688,7 +720,7 @@ func TestACredentialDroppedBeforeItsConnectionIsAppliedIsWithdrawn(t *testing.T)
 	_, scopes := f.hello()
 	require.Equal(t, []wire.HelloScope{{Key: "sdk-viewA", State: "sel-1"}}, scopes)
 
-	f.registry.SetDesired("sdk-env", nil)
+	f.setDesired("sdk-env", nil)
 	assert.Empty(t, f.reconcile(), "nothing is on the wire before the connection is applied")
 	assert.True(t, f.known("sdk-viewA"), "the hello named it")
 
@@ -712,9 +744,9 @@ func TestACredentialDroppedBeforeItsConnectionIsAppliedIsWithdrawn(t *testing.T)
 // attempt fails, because nothing holds it any more.
 func TestADroppedCredentialIsForgottenWhenTheAttemptThatNamedItFails(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.hello()
-	f.registry.SetDesired("sdk-env", nil)
+	f.setDesired("sdk-env", nil)
 	assert.Empty(t, f.reconcile())
 	assert.True(t, f.known("sdk-viewA"), "the attempt may still connect")
 
@@ -727,34 +759,29 @@ func TestADroppedCredentialIsForgottenWhenTheAttemptThatNamedItFails(t *testing.
 // replacement waits for the withdrawal.
 func TestAnUnansweredDroppedPresentationHoldsItsSlot(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-a"))
+	f.setDesired("sdk-env", want("sdk-a"))
 	f.connect(wire.Welcome{MaxScopes: 1})
 
-	f.registry.SetDesired("sdk-env", want("sdk-b"))
+	f.setDesired("sdk-env", want("sdk-b"))
 	assert.Empty(t, f.reconcile(), "sdk-a still holds the only slot")
 
 	f.deliver(intent("sdk-a", false))
 	assert.Equal(t, append(removed("sdk-a"), added("sdk-b")...), f.reconcile())
 }
 
-// Configuration can want a credential again while its withdrawal is sent. The server drops
-// the registration, so the registry registers the credential again with a full transfer.
-func TestACredentialWantedAgainDuringItsWithdrawalIsRegisteredAgain(t *testing.T) {
+// Configuration can want a credential again after its withdrawal is sent. The server has
+// dropped the registration, so the registry registers the credential again with a full
+// transfer and serves none of the withdrawn data meanwhile.
+func TestACredentialWantedAgainAfterItsWithdrawalIsRegisteredAgain(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-viewA", "sel-1")
 
-	f.registry.SetDesired("sdk-env", nil)
-	f.sender.during = func(s sent) {
-		if s.op == "remove" {
-			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
-		}
-	}
+	f.setDesired("sdk-env", nil)
 	assert.Equal(t, removed("sdk-viewA"), f.reconcile())
-	f.sender.during = nil
+	f.setDesired("sdk-env", want("sdk-viewA"))
 
-	assert.True(t, f.known("sdk-viewA"))
 	assert.Equal(t, Unregistered, f.state("sdk-viewA"))
 	assert.NotContains(t, f.objects.Scopes(), "sdk-viewA")
 	_, servable := f.registry.Servable("sdk-viewA")
@@ -767,14 +794,14 @@ func TestACredentialWantedAgainDuringItsWithdrawalIsRegisteredAgain(t *testing.T
 // no connection to go to, and a withdrawal would race the answer to the hello.
 func TestNothingIsSentBetweenAHelloAndItsConnection(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-viewA", "sel-1")
 	f.deliver(session.Disconnected{})
 
 	_, scopes := f.hello()
 	require.Equal(t, []wire.HelloScope{{Key: "sdk-viewA", State: "sel-1"}}, scopes)
-	f.registry.SetDesired("sdk-env", want("sdk-viewB"))
+	f.setDesired("sdk-env", want("sdk-viewB"))
 	assert.Empty(t, f.reconcile(), "the new connection is not applied")
 	assert.True(t, f.known("sdk-viewA"), "the hello named it")
 
@@ -795,7 +822,7 @@ func TestTheNextHelloReflectsTheOldConnectionsLastErrors(t *testing.T) {
 	for _, code := range []string{wire.ErrorVerificationUnavailable, wire.ErrorScopeRevoked} {
 		t.Run(code, func(t *testing.T) {
 			f := newFixture(t)
-			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.setDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 			f.hydrate("sdk-viewA", "sel-1")
 
@@ -817,11 +844,11 @@ func TestTheNextHelloReflectsTheOldConnectionsLastErrors(t *testing.T) {
 // next connection, and the next hello presents the credential instead.
 func TestARegistrationInterruptedByADisconnectIsPresentedByTheNextHello(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-a"))
+	f.setDesired("sdk-env", want("sdk-a"))
 	f.connect(wire.Welcome{MaxScopes: 2})
 	f.hydrate("sdk-a", "sel-a")
 
-	f.registry.SetDesired("sdk-env", want("sdk-a", "sdk-b", "sdk-c"))
+	f.setDesired("sdk-env", want("sdk-a", "sdk-b", "sdk-c"))
 	f.sender.err = session.ErrNotConnected
 	assert.Equal(t, added("sdk-b"), f.reconcile())
 	f.sender.err = nil
@@ -841,17 +868,17 @@ func TestARegistrationInterruptedByADisconnectIsPresentedByTheNextHello(t *testi
 // its selector.
 func TestAWithdrawalInterruptedByADisconnectLeavesTheCredentialToTheNextHello(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-viewA", "sel-1")
 
-	f.registry.SetDesired("sdk-env", nil)
+	f.setDesired("sdk-env", nil)
 	f.sender.err = session.ErrNotConnected
 	assert.Equal(t, removed("sdk-viewA"), f.reconcile())
 	f.sender.err = nil
 	assert.True(t, f.known("sdk-viewA"), "the withdrawal is not on the wire")
 
-	f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+	f.setDesired("sdk-env", want("sdk-viewA"))
 	f.deliver(session.Disconnected{})
 	_, scopes := f.hello()
 	assert.Equal(t, []wire.HelloScope{{Key: "sdk-viewA", State: "sel-1"}}, scopes)
@@ -895,44 +922,44 @@ func TestOnlyTrafficForAPresentedCredentialIsAdmitted(t *testing.T) {
 		admits []string
 	}{
 		{"never presented", func(f *fixture) {
-			f.registry.SetDesired("sdk-env", want("sdk-env"))
+			f.setDesired("sdk-env", want("sdk-env"))
 			f.connect(wire.Welcome{})
 		}, nil},
 		{"presented, awaiting its answer", func(f *fixture) {
-			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.setDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 		}, []string{"server-intent", "resume server-intent", "error"}},
 		{"hydrating", func(f *fixture) {
-			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.setDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 			f.deliver(intent("sdk-viewA", false))
 		}, []string{"server-intent", "resume server-intent", "error", "ref", "ref-delete", "ref-batch", "payload-transferred"}},
 		{"synced", func(f *fixture) {
-			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.setDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 			f.hydrate("sdk-viewA", "sel-1")
 		}, []string{"server-intent", "resume server-intent", "error", "ref", "ref-delete", "ref-batch", "payload-transferred"}},
 		{"refused", func(f *fixture) {
-			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.setDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 			f.deliver(scopeError("sdk-viewA", wire.ErrorVerificationUnavailable))
 		}, []string{"server-intent", "error"}},
 		{"rejected", func(f *fixture) {
-			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.setDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 			f.deliver(scopeError("sdk-viewA", wire.ErrorInvalidKey))
 		}, []string{"server-intent"}},
 		{"off the wire after a disconnect", func(f *fixture) {
-			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.setDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 			f.hydrate("sdk-viewA", "sel-1")
 			f.deliver(session.Disconnected{})
 		}, nil},
 		{"withdrawn", func(f *fixture) {
-			f.registry.SetDesired("sdk-env", want("sdk-viewA"))
+			f.setDesired("sdk-env", want("sdk-viewA"))
 			f.connect(wire.Welcome{})
 			f.hydrate("sdk-viewA", "sel-1")
-			f.registry.SetDesired("sdk-env", nil)
+			f.setDesired("sdk-env", nil)
 			require.Equal(t, removed("sdk-viewA"), f.reconcile())
 		}, nil},
 	}
@@ -945,7 +972,7 @@ func TestOnlyTrafficForAPresentedCredentialIsAdmitted(t *testing.T) {
 				for _, admitted := range tc.admits {
 					want = want || admitted == name
 				}
-				assert.Equal(t, want, f.registry.Admits(build("sdk-viewA")), name)
+				assert.Equal(t, want, f.registry.admits(build("sdk-viewA")), name)
 			}
 		})
 	}
@@ -964,14 +991,14 @@ func TestUntaggedTrafficIsAlwaysAdmitted(t *testing.T) {
 		session.Disconnected{},
 		session.HelloRequest{Answer: func(string, []wire.HelloScope) {}},
 	} {
-		assert.True(t, f.registry.Admits(msg), "%T", msg)
+		assert.True(t, f.registry.admits(msg), "%T", msg)
 	}
 }
 
 // A stray hydration for a credential the relay never presented builds no store scope.
 func TestAStrayHydrationBuildsNothing(t *testing.T) {
 	f := newFixture(t)
-	f.registry.SetDesired("sdk-env", want("sdk-env"))
+	f.setDesired("sdk-env", want("sdk-env"))
 	f.connect(wire.Welcome{})
 	f.hydrate("sdk-env", "sel-1")
 

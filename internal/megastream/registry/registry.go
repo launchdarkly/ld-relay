@@ -3,9 +3,10 @@ package registry
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/megastream/session"
@@ -15,10 +16,10 @@ import (
 )
 
 const (
-	// ReconcileInterval is how often the owner of a registry calls Reconcile when no message
-	// prompts it. The timer is what makes a failed send, a lapsed expiry or a due retry take
-	// effect without a message arriving.
-	ReconcileInterval = 5 * time.Second
+	// resendDelay is how long Run waits to reconcile again after a send fails on a connection
+	// that is still open. Usually the disconnect arrives first and makes the retry
+	// unnecessary.
+	resendDelay = 5 * time.Second
 
 	// retryInitialDelay and retryNormalCeiling bound the retries after a failure that clears
 	// with time: a verification outage or a rate limit.
@@ -32,10 +33,16 @@ const (
 	retryExtendedCeiling      = 30 * time.Minute
 )
 
-// Sender is the part of a session the registry drives. The session satisfies it.
+// Sender is the part of a session that the registry sends on.
 type Sender interface {
 	Register(ctx context.Context, key string) error
 	Deregister(ctx context.Context, scope string) error
+}
+
+// Session is the part of a session that Run drives. *session.Session satisfies it.
+type Session interface {
+	Sender
+	Messages() <-chan any
 }
 
 // Option changes how a Registry measures time or backs off. Tests use these to make the
@@ -55,17 +62,31 @@ func WithRetryOptions(options ...retry.Option) Option {
 // Registry reconciles the credentials configuration wants against what the server has said,
 // and drives the store's scope lifecycle.
 //
-// Admits, Apply and Reconcile must be called from one goroutine, the one that consumes the
-// session's messages. That goroutine answers each hello request, so the session cannot open a
-// new connection while Reconcile is sending on the old one. The other methods are safe to call
-// from any goroutine.
+// One goroutine owns the registry's state: the goroutine that calls Run. Run takes its inputs
+// one at a time, in order, in one loop: the session's messages, configuration changes, and
+// its own timer. It needs no lock, because nothing else changes that state. The other
+// methods are safe to call from any goroutine. SetDesired posts to the loop, and Servable and
+// Statuses read the latest snapshot that the loop published.
 type Registry struct {
 	logger       *slog.Logger
 	store        *store.Store
 	now          func() time.Time
 	retryOptions []retry.Option
 
-	mu     sync.Mutex
+	// pending holds the latest configuration that SetDesired posted and the loop has not taken
+	// yet. Only the latest matters, because each configuration replaces the one before it.
+	pending atomic.Pointer[configuration]
+	// changed wakes the loop after SetDesired. Its buffer of one holds a wake-up that the loop
+	// has not taken yet, so SetDesired never blocks.
+	changed chan struct{}
+
+	// published is the snapshot that Servable and Statuses read.
+	published atomic.Pointer[map[string]scope]
+
+	// The fields below belong to the goroutine that runs the loop.
+
+	// dirty records that the state changed after the last snapshot.
+	dirty  bool
 	scopes map[string]*scope
 	// root is the credential naming the session. It authorizes the connection and bounds
 	// what the base scope may carry, and it contributes no content unless it is also wanted
@@ -81,6 +102,14 @@ type Registry struct {
 	maxScopes int
 	// connected records whether the session has an established connection.
 	connected bool
+	// resendAt is when to reconcile again after a send failed, or zero.
+	resendAt time.Time
+}
+
+// configuration is one desired set, as SetDesired received it.
+type configuration struct {
+	root   string
+	wanted []Desired
 }
 
 // New builds a registry over a store.
@@ -89,15 +118,60 @@ func New(logger *slog.Logger, objects *store.Store, options ...Option) *Registry
 		logger = slog.Default()
 	}
 	r := &Registry{
-		logger: logger.With("component", "MegaStreamRegistry"),
-		store:  objects,
-		now:    time.Now,
-		scopes: map[string]*scope{},
+		logger:  logger.With("component", "MegaStreamRegistry"),
+		store:   objects,
+		now:     time.Now,
+		changed: make(chan struct{}, 1),
+		scopes:  map[string]*scope{},
 	}
 	for _, option := range options {
 		option(r)
 	}
+	r.published.Store(&map[string]scope{})
 	return r
+}
+
+// Run owns the registry until the context ends or the session's message channel closes.
+// Call it once.
+//
+// Each pass of the loop takes one input, then reconciles and publishes a snapshot:
+//
+//   - A message from the session is filtered, applied to the store, and then applied to the
+//     registry. The loop takes messages in stream order.
+//   - A configuration change replaces the desired set.
+//   - The timer fires when a retry or an expiry is due, or when a failed send must be tried
+//     again.
+//
+// Run also sends on the session. A send goes from this goroutine, which also answers each
+// hello request, so the session cannot open a new connection during the send. A send that Run
+// plans for one connection goes to that connection or fails. It never reaches the next one.
+func (r *Registry) Run(ctx context.Context, sess Session) {
+	messages := sess.Messages()
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	for {
+		r.reconcile(ctx, sess)
+		r.publish()
+
+		var wake <-chan time.Time
+		if at := r.nextDeadline(); !at.IsZero() {
+			timer.Reset(at.Sub(r.now()))
+			wake = timer.C
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case msg, ok := <-messages:
+			if !ok {
+				return
+			}
+			r.deliver(msg)
+		case <-r.changed:
+			r.takeDesired()
+		case <-wake:
+		}
+	}
 }
 
 // SetDesired replaces the wanted credential set wholesale, which is how configuration and
@@ -109,15 +183,28 @@ func New(logger *slog.Logger, objects *store.Store, options ...Option) *Registry
 // not, which keeps the base scope down to those views' members. A new root takes effect at
 // the next handshake, because the root cannot change during a session.
 //
-// SetDesired only records state. Reconcile sends whatever the change calls for.
+// SetDesired does not block. It posts the set to the loop, and the loop sends whatever the
+// change calls for. When a second call comes before the loop takes the first, the loop
+// applies only the second.
 func (r *Registry) SetDesired(root string, wanted []Desired) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.pending.Store(&configuration{root: root, wanted: append([]Desired(nil), wanted...)})
+	select {
+	case r.changed <- struct{}{}:
+	default:
+	}
+}
 
-	r.root = root
+// takeDesired applies the latest configuration that SetDesired posted.
+func (r *Registry) takeDesired() {
+	config := r.pending.Swap(nil)
+	if config == nil {
+		return
+	}
+	r.dirty = true
+	r.root = config.root
 
-	seen := make(map[string]struct{}, len(wanted))
-	for _, want := range wanted {
+	seen := make(map[string]struct{}, len(config.wanted))
+	for _, want := range config.wanted {
 		seen[want.Key] = struct{}{}
 		if sc := r.scopes[want.Key]; sc != nil {
 			sc.desired = want
@@ -133,9 +220,25 @@ func (r *Registry) SetDesired(root string, wanted []Desired) {
 	}
 }
 
-// helloLocked assembles a handshake and records it as presented. It answers the session's
-// request before every connection attempt, so a reconnect presents whatever is currently
-// wanted, with the latest selectors the store may offer. The caller holds the lock.
+// deliver takes one value from the session's output stream. Traffic that admits refuses
+// never reaches the store or the registry.
+func (r *Registry) deliver(msg any) {
+	if !r.admits(msg) {
+		return
+	}
+	if err := r.store.Apply(msg); err != nil {
+		// The registry does not apply a message that the store refused. Otherwise the
+		// registry would record a scope state that the store does not have.
+		r.logger.Warn("the MegaStream store refused a message",
+			"type", fmt.Sprintf("%T", msg), "error", err)
+		return
+	}
+	r.apply(msg)
+}
+
+// hello assembles a handshake and records it as presented. It answers the session's request
+// before every connection attempt, so a reconnect presents whatever is currently wanted, with
+// the latest selectors the store may offer.
 //
 // Every wanted credential the scope bound allows is presented, including one that was
 // rejected or refused. A reconnect is the natural point to try it again.
@@ -143,7 +246,7 @@ func (r *Registry) SetDesired(root string, wanted []Desired) {
 // The request arrives after the previous attempt's Disconnected, so every credential is off
 // the wire here. The attempt's own Disconnected takes the presentation back if the handshake
 // fails.
-func (r *Registry) helloLocked() (string, []wire.HelloScope) {
+func (r *Registry) hello() (string, []wire.HelloScope) {
 	now := r.now()
 	var wanted []string
 	for key, sc := range r.scopes {
@@ -151,7 +254,7 @@ func (r *Registry) helloLocked() (string, []wire.HelloScope) {
 			wanted = append(wanted, key)
 		}
 	}
-	keys := r.boundLocked(wanted, 0)
+	keys := r.bound(wanted, 0)
 	if left := len(wanted) - len(keys); left > 0 {
 		// Logged once per handshake rather than on every reconcile, which runs often.
 		r.logger.Warn("more credentials are configured than this session may register",
@@ -172,13 +275,13 @@ func (r *Registry) helloLocked() (string, []wire.HelloScope) {
 	return r.root, scopes
 }
 
-// boundLocked orders candidates and keeps as many as the scope bound has room for, given that
-// occupied slots are already taken. The caller holds the lock.
+// bound orders candidates and keeps as many as the scope bound has room for, given that
+// occupied slots are already taken.
 //
 // When the configuration exceeds the bound, a credential that has been served keeps its
 // claim over one that has not, so a growing configuration does not change which keys are
 // served. Ties break by key, so the choice is the same on every connection.
-func (r *Registry) boundLocked(candidates []string, occupied int) []string {
+func (r *Registry) bound(candidates []string, occupied int) []string {
 	sort.Slice(candidates, func(i, j int) bool {
 		a, b := r.scopes[candidates[i]], r.scopes[candidates[j]]
 		if a.servable != b.servable {
@@ -196,8 +299,8 @@ func (r *Registry) boundLocked(candidates []string, occupied int) []string {
 	return candidates
 }
 
-// Admits reports whether the owner may apply a message at all. The owner calls it before it
-// passes the message to the store or to Apply, so that traffic for a credential the relay
+// admits reports whether the loop may apply a message at all. The loop calls it before it
+// passes the message to the store or to apply, so that traffic for a credential the relay
 // did not ask for never builds state anywhere.
 //
 // A message that names no scope is always admitted. A scope-tagged message is admitted by
@@ -218,14 +321,11 @@ func (r *Registry) boundLocked(candidates []string, occupied int) []string {
 //
 // The rule drops what arrives for an earlier registration of the same credential after a
 // scope-remove, and anything a faulty server sends for a credential that was never presented.
-func (r *Registry) Admits(msg any) bool {
+func (r *Registry) admits(msg any) bool {
 	scope, answer := scopeOf(msg)
 	if scope == "" {
 		return true
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	sc := r.scopes[scope]
 	if sc == nil {
 		return false
@@ -272,41 +372,45 @@ func scopeOf(msg any) (scope string, answer bool) {
 	}
 }
 
-// Apply consumes one value from the session's output stream.
-//
-// Apply records state only. Reconcile does all the sending, so a send that fails is retried
-// on the next call without any special recovery.
-func (r *Registry) Apply(msg any) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
+// apply records what one admitted message says about the registry's state. It sends
+// nothing. Reconcile does all the sending, so a send that fails is tried again on the next
+// pass without any special recovery.
+func (r *Registry) apply(msg any) {
 	switch typed := msg.(type) {
 	case session.HelloRequest:
-		typed.Answer(r.helloLocked())
+		// The loop can take a hello request before a configuration change that came first.
+		// The handshake must present the latest configuration, so the change goes first.
+		r.takeDesired()
+		typed.Answer(r.hello())
 	case session.Connected:
-		r.onConnectedLocked(typed)
+		r.onConnected(typed)
 	case session.Disconnected:
-		r.onDisconnectedLocked()
+		r.onDisconnected()
 	case wire.ServerIntent:
-		r.onIntentLocked(typed)
+		r.onIntent(typed)
 	case wire.PayloadTransferred:
-		r.onCursorLocked(typed)
+		r.onCursor(typed)
 	case wire.ErrorMessage:
-		r.onErrorLocked(typed)
+		r.onError(typed)
 	case wire.Goodbye:
-		r.onGoodbyeLocked(typed)
+		r.onGoodbye(typed)
+	default:
+		// Objects and refs belong to the store alone.
+		return
 	}
+	r.dirty = true
 }
 
-func (r *Registry) onConnectedLocked(connected session.Connected) {
+func (r *Registry) onConnected(connected session.Connected) {
 	r.connected = true
 	// Each welcome replaces the bound. A welcome without one advertises no bound, so a limit
 	// that the server has raised or removed does not keep credentials unregistered.
 	r.maxScopes = connected.Welcome.MaxScopes
 }
 
-func (r *Registry) onDisconnectedLocked() {
+func (r *Registry) onDisconnected() {
 	r.connected = false
+	r.resendAt = time.Time{}
 	// Presentation is per connection, so nothing is on the wire any more. Servability is
 	// untouched, because a disconnect is bounded staleness rather than an outage.
 	for _, sc := range r.scopes {
@@ -316,11 +420,11 @@ func (r *Registry) onDisconnectedLocked() {
 	}
 }
 
-// onIntentLocked records that the server opened a scope. A scope-tagged message for a
-// credential that is not presented is ignored. It can only be one emitted before a withdrawal
-// that the server has not processed yet. After an error answered the presentation, only a full
+// onIntent records that the server opened a scope. A scope-tagged message for a credential
+// that is not presented is ignored. It can only be one emitted before a withdrawal that the
+// server has not processed yet. After an error answered the presentation, only a full
 // transfer opens the scope. That error was stale, and the full transfer is the true answer.
-func (r *Registry) onIntentLocked(intent wire.ServerIntent) {
+func (r *Registry) onIntent(intent wire.ServerIntent) {
 	sc := r.scopes[intent.Scope]
 	if sc == nil {
 		return
@@ -335,7 +439,7 @@ func (r *Registry) onIntentLocked(intent wire.ServerIntent) {
 	}
 }
 
-func (r *Registry) onCursorLocked(cursor wire.PayloadTransferred) {
+func (r *Registry) onCursor(cursor wire.PayloadTransferred) {
 	sc := r.scopes[cursor.Scope]
 	if sc == nil || sc.state != Hydrating && sc.state != Synced {
 		return
@@ -349,10 +453,9 @@ func (r *Registry) onCursorLocked(cursor wire.PayloadTransferred) {
 	}
 }
 
-// onErrorLocked applies a scope-tagged error. The two classes do opposite things to the
-// store, and conflating them loses data in one direction or blinds a credential's SDKs in the
-// other.
-func (r *Registry) onErrorLocked(report wire.ErrorMessage) {
+// onError applies a scope-tagged error. The two classes do opposite things to the store, and
+// conflating them loses data in one direction or blinds a credential's SDKs in the other.
+func (r *Registry) onError(report wire.ErrorMessage) {
 	if report.Scope == "" {
 		// An untagged error is advisory. Only a goodbye ends a session.
 		r.logger.Warn("MegaStream reported a connection-level error",
@@ -374,7 +477,7 @@ func (r *Registry) onErrorLocked(report wire.ErrorMessage) {
 			"scope", masked(report.Scope), "code", report.Code, "message", report.Message)
 
 	case destroysScope(report.Code):
-		r.destroyLocked(report.Scope, sc, report.Code)
+		r.destroy(report.Scope, sc, report.Code)
 		r.logger.Warn("MegaStream rejected a credential",
 			"scope", masked(report.Scope), "code", report.Code)
 
@@ -384,7 +487,7 @@ func (r *Registry) onErrorLocked(report wire.ErrorMessage) {
 		// it is a refusal.
 		sc.state = Refused
 		sc.lastError = report.Code
-		r.scheduleRetryLocked(sc, report.Code)
+		r.scheduleRetry(sc, report.Code)
 		// The membership stays so the credential's SDKs keep being served. Only the
 		// selector goes, so the next registration is a full transfer rather than a delta
 		// onto a membership the base store may have lost objects from.
@@ -394,32 +497,32 @@ func (r *Registry) onErrorLocked(report wire.ErrorMessage) {
 	}
 }
 
-// onGoodbyeLocked handles the root's revocation. It ends the session in place of a
-// scope-tagged error, so when the root is also registered as a scope, the goodbye is that
-// scope's destruction too.
-func (r *Registry) onGoodbyeLocked(goodbye wire.Goodbye) {
+// onGoodbye handles the root's revocation. It ends the session in place of a scope-tagged
+// error, so when the root is also registered as a scope, the goodbye is that scope's
+// destruction too.
+func (r *Registry) onGoodbye(goodbye wire.Goodbye) {
 	if goodbye.Code != wire.GoodbyeRootRevoked {
 		return
 	}
 	root := r.sessionRoot
 	r.logger.Error("the MegaStream root credential was revoked", "scope", masked(root))
 	if sc := r.scopes[root]; sc != nil && sc.state.presented() {
-		r.destroyLocked(root, sc, wire.ErrorScopeRevoked)
+		r.destroy(root, sc, wire.ErrorScopeRevoked)
 	}
 }
 
-// destroyLocked discards a scope the server destroyed. Both the membership and the selector
-// go, which stops a later presentation of the same credential from resuming a delta onto an
+// destroy discards a scope the server destroyed. Both the membership and the selector go,
+// which stops a later presentation of the same credential from resuming a delta onto an
 // empty membership.
-func (r *Registry) destroyLocked(key string, sc *scope, code string) {
+func (r *Registry) destroy(key string, sc *scope, code string) {
 	sc.state = Rejected
 	sc.servable = false
 	sc.lastError = code
-	r.scheduleRetryLocked(sc, code)
+	r.scheduleRetry(sc, code)
 	r.store.RemoveScope(key)
 }
 
-func (r *Registry) scheduleRetryLocked(sc *scope, code string) {
+func (r *Registry) scheduleRetry(sc *scope, code string) {
 	if sc.retry == nil {
 		sc.retry = retry.NewStrategy(retry.Config{
 			InitialDelay:         retryInitialDelay,
@@ -432,42 +535,19 @@ func (r *Registry) scheduleRetryLocked(sc *scope, code string) {
 	sc.retryAt = r.now().Add(sc.retry.NextWait())
 }
 
-// action is one message Reconcile sends.
-type action struct {
-	key      string
-	register bool
-	// previous is the state to restore when the send fails, so the next call tries again.
-	previous State
-}
-
-// Reconcile sends whatever the difference between desired and wire state calls for. The
-// owner calls it after each message and every ReconcileInterval.
+// reconcile sends whatever the difference between desired and wire state calls for. The loop
+// calls it after each input.
 //
 //   - A wanted credential that is not on the wire is registered once its retry is due and
 //     the scope bound has room for it.
 //   - A credential that is no longer wanted is withdrawn once the server has answered its
 //     presentation, and then forgotten. One that is not on the wire is forgotten at once.
-func (r *Registry) Reconcile(ctx context.Context, sender Sender) {
-	actions := r.plan()
-	for _, act := range actions {
-		var err error
-		if act.register {
-			err = sender.Register(ctx, act.key)
-		} else {
-			err = sender.Deregister(ctx, act.key)
-		}
-		r.settle(act, err)
-	}
-}
-
-// plan decides the sends and claims their states before any send, so a message applied
-// meanwhile sees the state the send produces.
-func (r *Registry) plan() []action {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
+//
+// The first send that fails ends the pass. The connection is usually gone, and a later pass
+// tries again.
+func (r *Registry) reconcile(ctx context.Context, sender Sender) {
 	now := r.now()
-	var actions []action
+	var withdrawals []string
 	occupied := 0
 	for key, sc := range r.scopes {
 		if sc.wants(now) {
@@ -483,11 +563,11 @@ func (r *Registry) plan() []action {
 			// This covers a hello whose connection is not applied yet, too: the server may
 			// resume the credential from the selector the hello offered.
 			// A credential that is hydrating or synced holds one too, but its withdrawal is
-			// sent before any registration in this call.
+			// sent before any registration in this pass.
 			occupied++
 		case Hydrating, Synced, Refused:
 			if r.connected {
-				actions = append(actions, action{key: key, previous: sc.state})
+				withdrawals = append(withdrawals, key)
 			}
 		case Rejected:
 			// The rejection can be a stale error from an earlier registration. Then the
@@ -495,71 +575,110 @@ func (r *Registry) plan() []action {
 			// stops that answer, and the server ignores it when nothing is registered.
 			// A new connection has no presentation, so the credential is forgotten.
 			if r.connected {
-				actions = append(actions, action{key: key, previous: sc.state})
+				withdrawals = append(withdrawals, key)
 			} else {
-				r.forgetLocked(key)
+				r.forget(key)
 			}
 		default:
-			r.forgetLocked(key)
+			r.forget(key)
 		}
 	}
-
 	if !r.connected {
-		return actions
+		return
 	}
+	r.resendAt = time.Time{}
+
+	sort.Strings(withdrawals)
+	for _, key := range withdrawals {
+		if !r.sent(sender.Deregister(ctx, key), key) {
+			return
+		}
+		r.forget(key)
+	}
+
 	var due []string
 	for key, sc := range r.scopes {
 		if sc.wants(now) && !sc.state.occupiesSlot() && !now.Before(sc.retryAt) {
 			due = append(due, key)
 		}
 	}
-	for _, key := range r.boundLocked(due, occupied) {
-		sc := r.scopes[key]
-		actions = append(actions, action{key: key, register: true, previous: sc.state})
-		sc.state = Presented
+	for _, key := range r.bound(due, occupied) {
+		if !r.sent(sender.Register(ctx, key), key) {
+			return
+		}
+		r.scopes[key].state = Presented
+		r.dirty = true
 	}
-	return actions
 }
 
-// settle records the outcome of one send.
-func (r *Registry) settle(act action, err error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	sc := r.scopes[act.key]
-	if sc == nil {
-		return
+// sent reports whether a send succeeded. After a failure it schedules another pass.
+//
+// A failed send leaves the credential's record as it was. A registration that is not on the
+// wire leaves the credential unregistered, and a withdrawal that is not on the wire leaves it
+// presented, so a later pass or the next hello takes it up again.
+func (r *Registry) sent(err error, key string) bool {
+	if err == nil {
+		return true
 	}
-	if err != nil {
-		if !errors.Is(err, session.ErrNotConnected) {
-			r.logger.Debug("could not reconcile a MegaStream scope",
-				"scope", masked(act.key), "error", err)
-		}
-		// The registration is not on the wire, so the credential goes back to the state
-		// it had. Nothing else ran on this goroutine since the plan claimed it.
-		if act.register {
-			sc.state = act.previous
-		}
-		return
+	if !errors.Is(err, session.ErrNotConnected) {
+		r.logger.Debug("could not reconcile a MegaStream scope",
+			"scope", masked(key), "error", err)
 	}
-	if act.register {
-		return
-	}
-	if sc.wants(r.now()) {
-		// Configuration wanted the credential again while the withdrawal was sent. The
-		// server has dropped the registration, so the store's scope goes, but the record
-		// stays as a new credential that the next call registers with a full transfer.
-		r.store.RemoveScope(act.key)
-		r.scopes[act.key] = &scope{desired: sc.desired}
-		return
-	}
-	r.forgetLocked(act.key)
+	r.resendAt = r.now().Add(resendDelay)
+	return false
 }
 
-// forgetLocked drops a withdrawn credential from both the registry and the store.
-func (r *Registry) forgetLocked(key string) {
+// nextDeadline returns the earliest time at which reconcile has something new to do without
+// a new input, or zero when there is no such time. That is a due retry, a lapsed expiry, or a
+// failed send to try again.
+func (r *Registry) nextDeadline() time.Time {
+	now := r.now()
+	var next time.Time
+	earliest := func(at time.Time) {
+		if at.After(now) && (next.IsZero() || at.Before(next)) {
+			next = at
+		}
+	}
+	if r.connected {
+		earliest(r.resendAt)
+	}
+	for _, sc := range r.scopes {
+		if !sc.wants(now) {
+			continue
+		}
+		earliest(sc.desired.Expires)
+		// A retry matters only on a connection, because the next hello presents the
+		// credential anyway. A refused credential's retry also ends the slot it reserves.
+		if r.connected && !sc.state.occupiesSlot() {
+			earliest(sc.retryAt)
+		}
+	}
+	return next
+}
+
+// forget drops a withdrawn credential from both the registry and the store.
+func (r *Registry) forget(key string) {
 	delete(r.scopes, key)
 	r.store.RemoveScope(key)
+	r.dirty = true
+}
+
+// publish replaces the snapshot that Servable and Statuses read, when the state changed after
+// the last one. Objects and refs do not change the registry's state, so most messages publish
+// nothing.
+func (r *Registry) publish() {
+	if !r.dirty {
+		return
+	}
+	r.dirty = false
+	snapshot := make(map[string]scope, len(r.scopes))
+	for key, sc := range r.scopes {
+		copied := *sc
+		// The retry strategy is not safe to share, and readers do not use it.
+		copied.retry = nil
+		snapshot[key] = copied
+	}
+	r.published.Store(&snapshot)
 }
 
 // Servable reports whether a credential may be served downstream, and its kind.
@@ -568,12 +687,12 @@ func (r *Registry) forgetLocked(key string) {
 // destruction: a disconnect, a resync, a refusal and a re-hydration all leave a credential
 // serving what it has, because bounded staleness beats an outage. A credential that
 // configuration no longer wants, or whose expiry has passed, is not served.
+//
+// Servable checks the expiry at the time of the call, not at the time of the snapshot. Thus a
+// credential stops being served on time even when no input wakes the loop.
 func (r *Registry) Servable(key string) (Kind, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	sc := r.scopes[key]
-	if sc == nil || !sc.servable || !sc.wants(r.now()) {
+	sc, ok := (*r.published.Load())[key]
+	if !ok || !sc.servable || !sc.wants(r.now()) {
 		return 0, false
 	}
 	return sc.desired.Kind, true
@@ -591,11 +710,9 @@ type Status struct {
 
 // Statuses reports every credential the registry knows about, ordered by key.
 func (r *Registry) Statuses() []Status {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	out := make([]Status, 0, len(r.scopes))
-	for key, sc := range r.scopes {
+	snapshot := *r.published.Load()
+	out := make([]Status, 0, len(snapshot))
+	for key, sc := range snapshot {
 		selector, _ := r.store.State(key)
 		out = append(out, Status{
 			Key: key, Kind: sc.desired.Kind, State: sc.state,
