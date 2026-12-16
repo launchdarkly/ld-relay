@@ -174,6 +174,27 @@ func TestDecodePutObjectPreservesContentVerbatim(t *testing.T) {
 	assert.Equal(t, original, got.(PutObject).Object)
 }
 
+// The largest object LaunchDarkly has served is about 19.4 MiB of raw JSON. put-object carries
+// it uncompressed, so the relay must decode a message that large, with or without zstd.
+func TestDecodeAcceptsAnObjectLargerThanTheLargestServed(t *testing.T) {
+	object := bytes.Repeat([]byte("x"), 24<<20)
+	body := frame(t, map[string]any{
+		"t": "put-object", "base": "payload-1", "kind": "flag",
+		"key": "f1", "version": 13, "object": object,
+	})
+
+	got, err := newTestCodec(t).Decode(body)
+	require.NoError(t, err)
+	assert.Len(t, got.(PutObject).Object, len(object))
+
+	encoder, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = encoder.Close() })
+	got, err = newTestCodec(t, CapabilityZstd).Decode(append([]byte{frameCompressed}, encoder.EncodeAll(body, nil)...))
+	require.NoError(t, err)
+	assert.Len(t, got.(PutObject).Object, len(object))
+}
+
 // Object kinds are an open set. An unrecognized kind travels exactly as a known one, because
 // relay is an intermediary and dropping it would starve a newer SDK behind an older relay.
 func TestDecodePutObjectCarriesUnknownKinds(t *testing.T) {
