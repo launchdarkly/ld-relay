@@ -17,12 +17,13 @@ const (
 )
 
 // MaxFrame bounds one inbound message, both as it arrives and after it inflates. A frame
-// carries a single message, so this is generous for any object LaunchDarkly serves.
+// carries a single message, and one object is one message, so the bound is the largest
+// object a relay can receive. It is 64 MiB, the limit agreed with Flag Delivery.
 //
 // The bound applies after decompression too, because a small compressed frame can inflate
 // without limit. Without it, one frame could make the relay allocate until it runs out of
 // memory. A frame that inflates past the bound is refused before the relay allocates for it.
-const MaxFrame = 16 << 20
+const MaxFrame = 64 << 20
 
 // Codec encodes and decodes the binary frames that follow the handshake. One Codec belongs
 // to one session, because whether frames carry a compression prefix is negotiated per
