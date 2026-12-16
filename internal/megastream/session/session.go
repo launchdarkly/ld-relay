@@ -45,21 +45,32 @@ const (
 // whole desired set, so a registration that could not be sent now is made at reconnect.
 var ErrNotConnected = errors.New("megastream: not connected")
 
-// HelloProvider supplies the contents of a handshake. The session calls it immediately
-// before every connection attempt, so a reconnect presents the caller's current desired set
-// with the most recently recorded selectors.
+// HelloRequest asks the consumer for the contents of the next handshake. The session emits one
+// on its message channel before every connection attempt and dials only once it is answered.
+//
+// The request travels in order with the messages, so the consumer answers it after it has
+// applied everything from the previous connection, including that attempt's Disconnected. The
+// consumer therefore builds the hello on the same goroutine that applies every other message,
+// and it can record what the hello presents without racing the old connection's tail.
 //
 // Root is the environment-wide server-side credential that authorizes the session. It
 // contributes no content unless the same value also appears among the scopes.
-type HelloProvider func() (root string, scopes []wire.HelloScope)
+type HelloRequest struct {
+	// Answer supplies the root and the scopes to present. The consumer calls it once. A
+	// second call has no effect.
+	Answer func(root string, scopes []wire.HelloScope)
+}
+
+// helloAnswer is what the consumer supplied for one HelloRequest.
+type helloAnswer struct {
+	root   string
+	scopes []wire.HelloScope
+}
 
 // Params configures a Session.
 type Params struct {
 	// StreamURI is the configured LaunchDarkly streaming base URI.
 	StreamURI *url.URL
-
-	// Hello supplies the root credential and the scopes to register.
-	Hello HelloProvider
 
 	// Capabilities the relay offers. MessagePack is implicitly required and may be omitted.
 	Capabilities []string
@@ -122,9 +133,6 @@ func New(params Params) (*Session, error) {
 	if params.StreamURI == nil {
 		return nil, errors.New("megastream: no streaming URI configured")
 	}
-	if params.Hello == nil {
-		return nil, errors.New("megastream: no hello provider configured")
-	}
 	streamURL, err := websocketURL(params.StreamURI)
 	if err != nil {
 		return nil, err
@@ -141,9 +149,11 @@ func New(params Params) (*Session, error) {
 	}, nil
 }
 
-// Messages is the session's ordered output. Each value is a Connected, a Disconnected, or
-// one of the message types in the wire package. Every connection attempt ends with a
-// Disconnected, whether or not it got as far as Connected.
+// Messages is the session's ordered output. Each value is a HelloRequest, a Connected, a
+// Disconnected, or one of the message types in the wire package. Every connection attempt
+// starts with a HelloRequest and ends with a Disconnected, whether or not it got as far as
+// Connected. The consumer must answer each HelloRequest, because the session does not dial
+// until it does.
 //
 // Heartbeats do not appear: the session answers them itself. Everything else the server
 // sends does, including a goodbye, because a close can carry news the caller needs, such as
@@ -194,6 +204,10 @@ func (s *Session) connectAndServe(ctx context.Context, policy *reconnectPolicy) 
 		}
 	}()
 
+	hello, err := s.requestHello(ctx)
+	if err != nil {
+		return err
+	}
 	socket, err := s.dial(ctx, policy)
 	if err != nil {
 		return err
@@ -205,7 +219,7 @@ func (s *Session) connectAndServe(ctx context.Context, policy *reconnectPolicy) 
 		_ = socket.CloseNow()
 	}()
 
-	welcome, err := s.handshake(ctx, socket, policy)
+	welcome, err := s.handshake(ctx, socket, policy, hello)
 	if err != nil {
 		return err
 	}
@@ -282,26 +296,48 @@ func (s *Session) serve(
 	}
 }
 
+// requestHello asks the consumer for the next handshake and waits for the answer. It refuses
+// a hello that could serve nothing, before any connection is made.
+func (s *Session) requestHello(ctx context.Context) (helloAnswer, error) {
+	answers := make(chan helloAnswer, 1)
+	request := HelloRequest{Answer: func(root string, scopes []wire.HelloScope) {
+		select {
+		case answers <- helloAnswer{root: root, scopes: scopes}:
+		default:
+		}
+	}}
+	if !s.emit(ctx, request) {
+		return helloAnswer{}, ctx.Err()
+	}
+	var answer helloAnswer
+	select {
+	case answer = <-answers:
+	case <-ctx.Done():
+		return helloAnswer{}, ctx.Err()
+	}
+	if answer.root == "" {
+		return helloAnswer{}, errors.New(
+			"megastream: no root credential configured for this environment")
+	}
+	if len(answer.scopes) == 0 {
+		return helloAnswer{}, errors.New(
+			"megastream: no scopes to register; the root credential alone serves nothing")
+	}
+	return answer, nil
+}
+
 // handshake sends the hello and waits for the server's answer.
 func (s *Session) handshake(
 	ctx context.Context,
 	socket *websocket.Conn,
 	policy *reconnectPolicy,
+	hello helloAnswer,
 ) (wire.Welcome, error) {
-	root, scopes := s.params.Hello()
-	if root == "" {
-		return wire.Welcome{}, errors.New(
-			"megastream: no root credential configured for this environment")
-	}
-	if len(scopes) == 0 {
-		return wire.Welcome{}, errors.New(
-			"megastream: no scopes to register; the root credential alone serves nothing")
-	}
 	frame, err := wire.EncodeHello(wire.Hello{
 		RelayVersion: s.params.RelayVersion,
 		Capabilities: s.params.Capabilities,
-		Root:         root,
-		Scopes:       scopes,
+		Root:         hello.root,
+		Scopes:       hello.scopes,
 		InstanceID:   s.params.InstanceID,
 	})
 	if err != nil {
@@ -357,6 +393,11 @@ func (s *Session) applyGoodbye(goodbye wire.Goodbye, policy *reconnectPolicy) {
 }
 
 // Register asks the server to register one more credential as a scope.
+//
+// Call Register and Deregister from the goroutine that answers each HelloRequest. The session
+// cannot open a new connection until that goroutine answers, so a send it planned for one
+// connection goes to that connection or fails with ErrNotConnected. It never reaches the next
+// connection.
 func (s *Session) Register(ctx context.Context, key string) error {
 	conn := s.current.Load()
 	if conn == nil {
