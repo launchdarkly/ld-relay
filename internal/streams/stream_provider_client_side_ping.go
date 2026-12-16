@@ -6,11 +6,11 @@ import (
 	"sync"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 
 	"github.com/launchdarkly/ld-relay/v9/config"
 
 	"github.com/launchdarkly/eventsource"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
 )
 
 // This is the standard implementation of a stream for client-side/mobile SDKs that sends only "ping" events,
@@ -29,7 +29,7 @@ type clientSidePingEnvStreamProvider struct {
 }
 
 type clientSidePingEnvStreamRepository struct {
-	store EnvStoreQueries
+	view dataview.View
 }
 
 func (s *clientSidePingStreamProvider) validateCredential(credential credential.SDKCredential) bool {
@@ -61,13 +61,13 @@ func (s *clientSidePingStreamProvider) HandlerV2(credential credential.SDKCreden
 
 func (s *clientSidePingStreamProvider) RegisterV1(
 	credential credential.SDKCredential,
-	store EnvStoreQueries,
+	view dataview.View,
 	_ *slog.Logger,
 ) EnvStreamProvider {
 	if !s.validateCredential(credential) {
 		return nil
 	}
-	repo := &clientSidePingEnvStreamRepository{store: store}
+	repo := &clientSidePingEnvStreamRepository{view: view}
 	s.fdv1Server.Register(credential.String(), repo)
 	envStream := &clientSidePingEnvStreamProvider{server: s.fdv1Server, channels: []string{credential.String()}}
 	return envStream
@@ -75,13 +75,13 @@ func (s *clientSidePingStreamProvider) RegisterV1(
 
 func (s *clientSidePingStreamProvider) RegisterV2(
 	credential credential.SDKCredential,
-	store EnvStoreQueries,
+	view dataview.View,
 	_ *slog.Logger,
 ) EnvStreamProvider {
 	if !s.validateCredential(credential) {
 		return nil
 	}
-	repo := &clientSidePingEnvStreamRepository{store: store}
+	repo := &clientSidePingEnvStreamRepository{view: view}
 	s.fdv2Server.Register(credential.String(), repo)
 	envStream := &clientSidePingEnvStreamProvider{server: s.fdv2Server, channels: []string{credential.String()}}
 	return envStream
@@ -94,20 +94,8 @@ func (s *clientSidePingStreamProvider) Close() {
 	})
 }
 
-func (e *clientSidePingEnvStreamProvider) Apply(changeSet subsystems.ChangeSet) {
-	switch changeSet.IntentCode() {
-	case subsystems.IntentTransferFull:
-		e.SetBasis(changeSet.Changes(), changeSet.Selector())
-	case subsystems.IntentTransferChanges:
-		e.ApplyDelta(changeSet.Changes(), changeSet.Selector())
-	}
-}
-
-func (e *clientSidePingEnvStreamProvider) SetBasis(events []subsystems.Change, selector subsystems.Selector) {
-	e.server.Publish(e.channels, MakePingEvent())
-}
-
-func (e *clientSidePingEnvStreamProvider) ApplyDelta(events []subsystems.Change, selector subsystems.Selector) {
+// Apply sends a ping for every update. A client-side SDK then asks again for its flag values.
+func (e *clientSidePingEnvStreamProvider) Apply(dataview.Update) {
 	e.server.Publish(e.channels, MakePingEvent())
 }
 
@@ -127,7 +115,7 @@ func (e *clientSidePingEnvStreamProvider) Close() {
 
 func (r *clientSidePingEnvStreamRepository) Replay(channel, id string) chan eventsource.Event {
 	out := make(chan eventsource.Event, 1)
-	if r.store.IsInitialized() { // See serverSideEnvStreamRepository.Replay
+	if r.view.Initialized() { // See serverSideEnvStreamRepository.Replay
 		out <- MakePingEvent()
 	}
 	close(out)

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/relayenv"
 	"github.com/launchdarkly/ld-relay/v9/internal/sharedtest/testclient"
 	"github.com/launchdarkly/ld-relay/v9/internal/sharedtest/testenv"
@@ -15,9 +16,6 @@ import (
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldbuilders"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
-
-	"go.opentelemetry.io/otel/codes"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,18 +33,6 @@ type headerCountingResponseWriter struct {
 func (w *headerCountingResponseWriter) WriteHeader(code int) {
 	w.headerWrites++
 	w.ResponseRecorder.WriteHeader(code)
-}
-
-// unknownDataKind is a data kind Relay does not recognize, for the default branch of the
-// snapshot loop.
-type unknownDataKind struct{}
-
-func (unknownDataKind) GetName() string { return "unknown-kind" }
-
-func (unknownDataKind) Serialize(ldstoretypes.ItemDescriptor) []byte { return nil }
-
-func (unknownDataKind) Deserialize([]byte) (ldstoretypes.ItemDescriptor, error) {
-	return ldstoretypes.ItemDescriptor{}, nil
 }
 
 // envWithStore builds an environment context whose read-only store is the given fake store, so a
@@ -80,9 +66,8 @@ func wrongTypedItem(key string) ldstoretypes.KeyedItemDescriptor {
 	}
 }
 
-// TestFlagCountExcludesTombstones covers the /sdk/flags count. GetAll includes placeholders for
-// deleted flags and serializeFlagsAsMap skips them, so counting the raw result reported flags
-// that were never in the response.
+// TestFlagCountExcludesTombstones covers the /sdk/flags count. The store keeps placeholders for
+// deleted flags, and the view leaves them out, so the count matches the flags in the response.
 func TestFlagCountExcludesTombstones(t *testing.T) {
 	recorder := installSpanRecorder(t)
 
@@ -113,115 +98,51 @@ func TestFlagCountExcludesTombstones(t *testing.T) {
 		"the flag count should match the flags in the response, not the raw store entries")
 }
 
-// TestSerializeErrorPathsInPollHandlerV2 reaches the three branches of the snapshot loop that
-// give up on the payload. Each must report the failure on the serialize span, send exactly one
-// 500, and start no response-write span -- the last two being what the `if !ok { return }` guard
-// after the closure is for.
-func TestSerializeErrorPathsInPollHandlerV2(t *testing.T) {
-	segment := ldbuilders.NewSegmentBuilder("a-segment").Version(1).Build()
-
+// TestFDv2PollLeavesOutStoreItemsOfTheWrongType checks that the FDv2 poll payload leaves out a store
+// item that is not a flag or a segment, and still serves the other items with a 200.
+func TestFDv2PollLeavesOutStoreItemsOfTheWrongType(t *testing.T) {
 	for _, params := range []struct {
-		name        string
-		collections []ldstoretypes.Collection
-		wantStatus  string
+		name string
+		kind ldstoretypes.DataKind
 	}{
-		{
-			name: "item under the flag kind is not a flag",
-			collections: []ldstoretypes.Collection{
-				{Kind: ldstoreimpl.Features(), Items: []ldstoretypes.KeyedItemDescriptor{wrongTypedItem("bad")}},
-			},
-			wantStatus: "error casting keyed item to feature flag",
-		},
-		{
-			name: "item under the segment kind is not a segment",
-			collections: []ldstoretypes.Collection{
-				{Kind: ldstoreimpl.Segments(), Items: []ldstoretypes.KeyedItemDescriptor{wrongTypedItem("bad")}},
-			},
-			wantStatus: "error casting keyed item to feature segment",
-		},
-		{
-			name: "a data kind Relay does not recognize",
-			collections: []ldstoretypes.Collection{
-				{Kind: unknownDataKind{}, Items: []ldstoretypes.KeyedItemDescriptor{
-					{Key: "x", Item: ldstoretypes.ItemDescriptor{Version: 1, Item: &segment}},
-				}},
-			},
-			wantStatus: "unexpected data kind in store snapshot",
-		},
+		{name: "item under the flag kind is not a flag", kind: ldstoreimpl.Features()},
+		{name: "item under the segment kind is not a segment", kind: ldstoreimpl.Segments()},
 	} {
 		t.Run(params.name, func(t *testing.T) {
-			recorder := installSpanRecorder(t)
-
-			store := testclient.NewFakeStore(params.collections)
+			collections := []ldstoretypes.Collection{
+				{Kind: ldstoreimpl.Features(), Items: []ldstoretypes.KeyedItemDescriptor{liveFlag("good")}},
+				{Kind: ldstoreimpl.Segments(), Items: []ldstoretypes.KeyedItemDescriptor{}},
+			}
+			for i := range collections {
+				if collections[i].Kind == params.kind {
+					collections[i].Items = append(collections[i].Items, wrongTypedItem("bad"))
+				}
+			}
+			store := testclient.NewFakeStore(collections)
 			req := buildPreRoutedRequest("GET", nil, make(http.Header), nil, envWithStore(store))
-			w := &headerCountingResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+			w := httptest.NewRecorder()
 
 			pollHandlerV2(w, req)
 
-			assert.Equal(t, http.StatusInternalServerError, w.Code)
-			assert.Equal(t, 1, w.headerWrites, "the handler should send exactly one status")
-			assert.Zero(t, w.Body.Len(), "a failed serialization should send no payload")
-
-			spans := recorder.Ended()
-			serialize := requireSpan(t, spans, tracing.SpanSerializePayload)
-			assert.Equal(t, codes.Error, serialize.Status().Code)
-			assert.Equal(t, params.wantStatus, serialize.Status().Description)
-			assertRecordedError(t, serialize, params.wantStatus)
-
-			assert.Empty(t, spansNamed(spans, tracing.SpanWriteResponse),
-				"no response was written, so there should be no write span")
-			assert.Zero(t, countStarted(recorder.Started(), tracing.SpanWriteResponse))
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.Contains(t, w.Body.String(), `"good"`)
+			assert.NotContains(t, w.Body.String(), `"bad"`)
 		})
 	}
 }
 
-// TestSerializeErrorPathInPollFlagOrSegment reaches the json.Marshal failure branch by storing an
-// item that cannot be marshaled, and makes the same assertions.
-func TestSerializeErrorPathInPollFlagOrSegment(t *testing.T) {
-	recorder := installSpanRecorder(t)
-
-	// A channel has no JSON representation, so json.Marshal fails on the stored item.
-	unmarshalable := ldstoretypes.KeyedItemDescriptor{
-		Key:  "bad-flag",
-		Item: ldstoretypes.ItemDescriptor{Version: 1, Item: make(chan int)},
-	}
+// TestPollFlagOrSegmentTreatsAStoreItemOfTheWrongTypeAsMissing checks that the single item endpoint
+// answers 404 for a store item that is not a flag.
+func TestPollFlagOrSegmentTreatsAStoreItemOfTheWrongTypeAsMissing(t *testing.T) {
 	store := testclient.NewFakeStore([]ldstoretypes.Collection{
-		{Kind: ldstoreimpl.Features(), Items: []ldstoretypes.KeyedItemDescriptor{unmarshalable}},
+		{Kind: ldstoreimpl.Features(), Items: []ldstoretypes.KeyedItemDescriptor{wrongTypedItem("bad-flag")}},
 	})
-
 	env := envWithStore(store)
 	req := buildPreRoutedRequest("GET", nil, make(http.Header), map[string]string{"key": "bad-flag"}, env)
 	w := &headerCountingResponseWriter{ResponseRecorder: httptest.NewRecorder()}
 
-	pollFlagOrSegment(env, ldstoreimpl.Features())(w, req)
+	pollFlagOrSegment(env, dataview.KindFlag)(w, req)
 
-	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Equal(t, http.StatusNotFound, w.Code)
 	assert.Equal(t, 1, w.headerWrites, "the handler should send exactly one status")
-	assert.Zero(t, w.Body.Len())
-
-	spans := recorder.Ended()
-	serialize := requireSpan(t, spans, tracing.SpanSerializePayload)
-	assert.Equal(t, codes.Error, serialize.Status().Code)
-	assertRecordedError(t, serialize, "json")
-
-	assert.Empty(t, spansNamed(spans, tracing.SpanWriteResponse))
-	assert.Zero(t, countStarted(recorder.Started(), tracing.SpanWriteResponse))
-}
-
-// assertRecordedError checks that RecordError was called, not just SetStatus: the error has to
-// reach the span as an exception event to show up in a trace viewer.
-func assertRecordedError(t *testing.T, span sdktrace.ReadOnlySpan, containing string) {
-	t.Helper()
-	for _, event := range span.Events() {
-		if event.Name != "exception" {
-			continue
-		}
-		for _, kv := range event.Attributes {
-			if kv.Key == "exception.message" {
-				assert.Contains(t, kv.Value.AsString(), containing)
-				return
-			}
-		}
-	}
-	assert.Failf(t, "no recorded error", "span %q has no exception event; events: %v", span.Name(), span.Events())
 }

@@ -1,6 +1,8 @@
 package streams
 
 import (
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,14 +20,11 @@ import (
 	"github.com/launchdarkly/ld-relay/v9/internal/basictypes"
 	"github.com/launchdarkly/ld-relay/v9/internal/concurrency"
 	"github.com/launchdarkly/ld-relay/v9/internal/initwrite"
-	"github.com/launchdarkly/ld-relay/v9/internal/sharedtest"
 
 	"github.com/launchdarkly/eventsource"
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldbuilders"
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldmodel"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 	helpers "github.com/launchdarkly/go-test-helpers/v3"
 
 	"github.com/stretchr/testify/assert"
@@ -75,10 +74,7 @@ func TestStreamProviderServerSide(t *testing.T) {
 
 	t.Run("initial event", func(t *testing.T) {
 		store := makeMockStore([]ldmodel.FeatureFlag{testFlag1, testFlag2}, []ldmodel.Segment{testSegment1})
-		allData := []ldstoretypes.Collection{
-			{Kind: ldstoreimpl.Features(), Items: store.flags},
-			{Kind: ldstoreimpl.Segments(), Items: store.segments},
-		}
+		allData := append(append([]dataview.Item{}, store.flags...), store.segments...)
 		withStreamProvider(t, 0, func(sp StreamProvider) {
 			esp := sp.RegisterV1(validCredential, store, slog.Default())
 			require.NotNil(t, esp)
@@ -98,10 +94,7 @@ func TestStreamProviderServerSide(t *testing.T) {
 			[]ldmodel.Segment{testSegment1Deleted},
 		)
 		storeWithoutDeleted := makeMockStore([]ldmodel.FeatureFlag{testFlag2}, []ldmodel.Segment{})
-		allDataWithoutDeleted := []ldstoretypes.Collection{
-			{Kind: ldstoreimpl.Features(), Items: storeWithoutDeleted.flags},
-			{Kind: ldstoreimpl.Segments(), Items: storeWithoutDeleted.segments},
-		}
+		allDataWithoutDeleted := append(append([]dataview.Item{}, storeWithoutDeleted.flags...), storeWithoutDeleted.segments...)
 		withStreamProvider(t, 0, func(sp StreamProvider) {
 			esp := sp.RegisterV1(validCredential, store, slog.Default())
 			require.NotNil(t, esp)
@@ -125,9 +118,9 @@ func TestStreamProviderServerSide(t *testing.T) {
 	})
 
 	t.Run("initial event - store error", func(t *testing.T) {
-		store := newMockStoreQueries()
-		store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
-			return nil, subsystems.NoSelector(), fakeError
+		store := newMockView()
+		store.setupSnapshotFn(func() (dataview.Snapshot, error) {
+			return dataview.Snapshot{}, fakeError
 		})
 
 		withStreamProvider(t, 0, func(sp StreamProvider) {
@@ -140,9 +133,9 @@ func TestStreamProviderServerSide(t *testing.T) {
 	})
 
 	t.Run("initial event - stream after a store error reads the store again", func(t *testing.T) {
-		store := newMockStoreQueries()
-		store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
-			return nil, subsystems.NoSelector(), fakeError
+		store := newMockView()
+		store.setupSnapshotFn(func() (dataview.Snapshot, error) {
+			return dataview.Snapshot{}, fakeError
 		})
 
 		withStreamProvider(t, 0, func(sp StreamProvider) {
@@ -152,16 +145,10 @@ func TestStreamProviderServerSide(t *testing.T) {
 
 			verifyHandlerEndsStream(t, sp, validCredential)
 
-			store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
-				return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-					ldstoreimpl.Features(): {},
-					ldstoreimpl.Segments(): {},
-				}, subsystems.NoSelector(), nil
+			store.setupSnapshotFn(func() (dataview.Snapshot, error) {
+				return dataview.Snapshot{}, nil
 			})
-			verifyHandlerInitialEvent(t, sp, validCredential, MakeServerSidePutEvent([]ldstoretypes.Collection{
-				{Kind: ldstoreimpl.Features(), Items: nil},
-				{Kind: ldstoreimpl.Segments(), Items: nil},
-			}))
+			verifyHandlerInitialEvent(t, sp, validCredential, MakeServerSidePutEvent(nil))
 		})
 	})
 
@@ -187,17 +174,10 @@ func TestStreamProviderServerSide(t *testing.T) {
 				Finish(subsystems.NewSelector("state", 1))
 			require.NoError(t, err)
 
-			newData := []ldstoretypes.Collection{
-				{Kind: ldstoreimpl.Features(), Items: []ldstoretypes.KeyedItemDescriptor{
-					{Key: testFlag1.Key, Item: sharedtest.FlagDesc(testFlag1)},
-				}},
-				{Kind: ldstoreimpl.Segments(), Items: []ldstoretypes.KeyedItemDescriptor{
-					{Key: testSegment1.Key, Item: sharedtest.SegmentDesc(testSegment1)},
-				}},
-			}
+			newData := []dataview.Item{flagItem(testFlag1), segmentItem(testSegment1)}
 
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil),
-				func() { esp.Apply(*changeSet) },
+				func() { esp.Apply(toUpdate(changeSet)) },
 				MakeServerSidePutEvent(newData),
 			)
 		})
@@ -226,8 +206,8 @@ func TestStreamProviderServerSide(t *testing.T) {
 			require.NoError(t, err)
 
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil),
-				func() { esp.Apply(*flagChangeSet) },
-				MakeServerSidePatchEvent(ldstoreimpl.Features(), testFlag1.Key, sharedtest.FlagDesc(testFlag1)),
+				func() { esp.Apply(toUpdate(flagChangeSet)) },
+				MakeServerSidePatchEvent(flagItem(testFlag1)),
 			)
 
 			assert.NoError(t, changeSetBuilder.ExpectChanges())
@@ -238,8 +218,8 @@ func TestStreamProviderServerSide(t *testing.T) {
 			require.NoError(t, err)
 
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil),
-				func() { esp.Apply(*segmentChangeSet) },
-				MakeServerSidePatchEvent(ldstoreimpl.Segments(), testSegment1.Key, sharedtest.SegmentDesc(testSegment1)),
+				func() { esp.Apply(toUpdate(segmentChangeSet)) },
+				MakeServerSidePatchEvent(segmentItem(testSegment1)),
 			)
 
 			assert.NoError(t, changeSetBuilder.ExpectChanges())
@@ -250,8 +230,8 @@ func TestStreamProviderServerSide(t *testing.T) {
 			require.NoError(t, err)
 
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil),
-				func() { esp.Apply(*deleteFlagChangeSet) },
-				MakeServerSideDeleteEvent(ldstoreimpl.Features(), testFlag1.Key, testFlag1.Version),
+				func() { esp.Apply(toUpdate(deleteFlagChangeSet)) },
+				MakeServerSideDeleteEvent(dataview.KindFlag, testFlag1.Key, testFlag1.Version),
 			)
 
 			assert.NoError(t, changeSetBuilder.ExpectChanges())
@@ -262,8 +242,8 @@ func TestStreamProviderServerSide(t *testing.T) {
 			require.NoError(t, err)
 
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSidePutEvent(nil),
-				func() { esp.Apply(*deleteSegmentChangeSet) },
-				MakeServerSideDeleteEvent(ldstoreimpl.Segments(), testSegment1.Key, testSegment1.Version),
+				func() { esp.Apply(toUpdate(deleteSegmentChangeSet)) },
+				MakeServerSideDeleteEvent(dataview.KindSegment, testSegment1.Key, testSegment1.Version),
 			)
 		})
 	})
@@ -297,15 +277,12 @@ func TestStreamProviderServerSide(t *testing.T) {
 			}
 		}
 
-		queryThatIncrementsFlagVersionOnEachCall := func() func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+		queryThatIncrementsFlagVersionOnEachCall := func() func() (dataview.Snapshot, error) {
 			nextVersion := 1
-			return func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+			return func() (dataview.Snapshot, error) {
 				flag := ldbuilders.NewFlagBuilder("flagkey").Version(nextVersion).Build()
 				nextVersion++
-				return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-					ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: flagKey, Item: sharedtest.FlagDesc(flag)}},
-					ldstoreimpl.Segments(): {},
-				}, subsystems.NoSelector(), nil
+				return dataview.Snapshot{Flags: []dataview.Item{flagItem(flag)}}, nil
 			}
 		}
 
@@ -322,9 +299,9 @@ func TestStreamProviderServerSide(t *testing.T) {
 		}
 
 		t.Run("second client connects after first computation is done", func(t *testing.T) {
-			store := newMockStoreQueries()
+			store := newMockView()
 			store.setupSnapshotFn(queryThatIncrementsFlagVersionOnEachCall())
-			repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default()}
+			repo := &serverSideEnvStreamRepository{view: store, logger: slog.Default()}
 
 			eventCh1 := repo.Replay("", "")
 			events1 := expectReplayedEvents(t, eventCh1)
@@ -343,10 +320,10 @@ func TestStreamProviderServerSide(t *testing.T) {
 			replayStarted := make(chan struct{}, 2)
 			replayCanFinish := make(chan struct{}, 1)
 			var gateFirstReplay sync.Once
-			store := newMockStoreQueries()
-			store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+			store := newMockView()
+			store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 				replayStarted <- struct{}{}
-				ret, selector, err := underlyingQuery()
+				ret, err := underlyingQuery()
 				gateFirstReplay.Do(func() {
 					<-replayCanFinish
 				})
@@ -357,9 +334,9 @@ func TestStreamProviderServerSide(t *testing.T) {
 				// the first one to complete, without adding just-for-tests instrumentation inside of
 				// serverSideEnvStreamRepository.getReplayEvent().
 
-				return ret, selector, err
+				return ret, err
 			})
-			repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default()}
+			repo := &serverSideEnvStreamRepository{view: store, logger: slog.Default()}
 
 			eventCh1 := repo.Replay("", "")
 			<-replayStarted
@@ -382,18 +359,15 @@ func TestStreamProviderServerSide(t *testing.T) {
 			replayStarted := make(chan struct{}, 2)
 			replayCanFinish := make(chan struct{})
 			var gateFirstReplay sync.Once
-			store := newMockStoreQueries()
-			store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+			store := newMockView()
+			store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 				replayStarted <- struct{}{}
 				gateFirstReplay.Do(func() {
 					<-replayCanFinish
 				})
-				return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-					ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: flagKey, Item: sharedtest.FlagDesc(flag)}},
-					ldstoreimpl.Segments(): {},
-				}, subsystems.NewSelector(currentState, 1), nil
+				return dataview.Snapshot{Selector: dataview.Selector{State: currentState, Version: 1}, Flags: []dataview.Item{flagItem(flag)}}, nil
 			})
-			repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default(), isV2: true}
+			repo := &serverSideEnvStreamRepository{view: store, logger: slog.Default(), isV2: true}
 
 			// The first client's basis matches the store's current state, so its replay should be
 			// an "up-to-date" intent with no data.
@@ -433,13 +407,13 @@ func TestStreamProviderServerSide(t *testing.T) {
 			// stop sending promptly instead of blocking forever on a send that nobody will receive.
 			snapshotReturned := make(chan struct{}, 1)
 			underlyingQuery := queryThatIncrementsFlagVersionOnEachCall()
-			store := newMockStoreQueries()
-			store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
-				data, selector, err := underlyingQuery()
+			store := newMockView()
+			store.setupSnapshotFn(func() (dataview.Snapshot, error) {
+				data, err := underlyingQuery()
 				snapshotReturned <- struct{}{}
-				return data, selector, err
+				return data, err
 			})
-			repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default()}
+			repo := &serverSideEnvStreamRepository{view: store, logger: slog.Default()}
 
 			ctx, cancel := context.WithCancel(context.Background())
 			eventCh := repo.ReplayWithContext(ctx, "", "")
@@ -465,13 +439,10 @@ func TestStreamProviderServerSide(t *testing.T) {
 
 func TestStreamReplayShedClosesConnectionWhenBudgetFull(t *testing.T) {
 	const flagKey = "flagkey"
-	store := newMockStoreQueries()
-	store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+	store := newMockView()
+	store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 		flag := ldbuilders.NewFlagBuilder(flagKey).Version(1).Build()
-		return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-			ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: flagKey, Item: sharedtest.FlagDesc(flag)}},
-			ldstoreimpl.Segments(): {},
-		}, subsystems.NoSelector(), nil
+		return dataview.Snapshot{Flags: []dataview.Item{flagItem(flag)}}, nil
 	})
 
 	// A budget with its only slot already held, so the replay must shed.
@@ -480,7 +451,7 @@ func TestStreamReplayShedClosesConnectionWhenBudgetFull(t *testing.T) {
 	require.True(t, ok)
 	defer release()
 
-	repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default(), initLimiter: limiter}
+	repo := &serverSideEnvStreamRepository{view: store, logger: slog.Default(), initLimiter: limiter}
 
 	// The connection's close hook, as withInitDeadline would install it. A shed replay must
 	// invoke it so the SDK reconnects instead of stranding on an open, uninitialized stream.
@@ -510,13 +481,10 @@ func TestStreamReplayShedClosesConnectionWhenBudgetFull(t *testing.T) {
 // write a warning, and the occupancy must come back, so a later client can use the queue.
 func TestStreamReplayQueuedClientDisconnectRelinquishesQueueSpot(t *testing.T) {
 	const flagKey = "flagkey"
-	store := newMockStoreQueries()
-	store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+	store := newMockView()
+	store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 		flag := ldbuilders.NewFlagBuilder(flagKey).Version(1).Build()
-		return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-			ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: flagKey, Item: sharedtest.FlagDesc(flag)}},
-			ldstoreimpl.Segments(): {},
-		}, subsystems.NoSelector(), nil
+		return dataview.Snapshot{Flags: []dataview.Item{flagItem(flag)}}, nil
 	})
 
 	waitForWaiting := func(n int, l *concurrency.Limiter) {
@@ -537,7 +505,7 @@ func TestStreamReplayQueuedClientDisconnectRelinquishesQueueSpot(t *testing.T) {
 
 	var recs []slog.Record
 	repo := &serverSideEnvStreamRepository{
-		store: store, logger: slog.New(capturingHandler{&recs}), initLimiter: limiter,
+		view: store, logger: slog.New(capturingHandler{&recs}), initLimiter: limiter,
 	}
 
 	cctx, cancel := context.WithCancel(context.Background())
@@ -579,13 +547,10 @@ func TestStreamReplayQueuedClientDisconnectRelinquishesQueueSpot(t *testing.T) {
 // each parked waiter would flood the log during a normal shutdown and look like an outage.
 func TestStreamReplayShutdownEndsQuietly(t *testing.T) {
 	const flagKey = "flagkey"
-	store := newMockStoreQueries()
-	store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+	store := newMockView()
+	store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 		flag := ldbuilders.NewFlagBuilder(flagKey).Version(1).Build()
-		return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-			ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: flagKey, Item: sharedtest.FlagDesc(flag)}},
-			ldstoreimpl.Segments(): {},
-		}, subsystems.NoSelector(), nil
+		return dataview.Snapshot{Flags: []dataview.Item{flagItem(flag)}}, nil
 	})
 
 	limiter := concurrency.New("t", concurrency.Params{MaxConcurrent: 1, MaxQueued: 1})
@@ -593,7 +558,7 @@ func TestStreamReplayShutdownEndsQuietly(t *testing.T) {
 
 	var recs []slog.Record
 	repo := &serverSideEnvStreamRepository{
-		store: store, logger: slog.New(capturingHandler{&recs}), initLimiter: limiter,
+		view: store, logger: slog.New(capturingHandler{&recs}), initLimiter: limiter,
 	}
 	eventCh := repo.ReplayWithContext(context.Background(), "", "")
 	select {
@@ -673,22 +638,19 @@ func TestStreamReplayQueuedClientRefreshesItsReadAfterAdmission(t *testing.T) {
 	var stateNow atomic.Int64
 	stateNow.Store(1)
 
-	store := newMockStoreQueries()
-	store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+	store := newMockView()
+	store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 		st := int(stateNow.Load())
 		flag := ldbuilders.NewFlagBuilder(flagKey).Version(st).Build()
 		sel := "s" + strconv.Itoa(st)
-		return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-			ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: flagKey, Item: sharedtest.FlagDesc(flag)}},
-			ldstoreimpl.Segments(): {},
-		}, subsystems.NewSelector(sel, st), nil
+		return dataview.Snapshot{Selector: dataview.Selector{State: sel, Version: st}, Flags: []dataview.Item{flagItem(flag)}}, nil
 	})
 
 	limiter := concurrency.New("t", concurrency.Params{MaxConcurrent: 1, MaxQueued: 1})
 	hold, ok := limiter.Acquire(context.Background()) // the only slot is held, so the client queues
 	require.True(t, ok)
 
-	repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default(), isV2: true, initLimiter: limiter}
+	repo := &serverSideEnvStreamRepository{view: store, logger: slog.Default(), isV2: true, initLimiter: limiter}
 
 	// The client asks at basis "s2" while the store is at s1: not up-to-date, so it needs a
 	// full basis and parks in the queue.
@@ -738,22 +700,19 @@ func TestStreamReplayQueuedFullBasisIsSerializedFromPostAdmissionRead(t *testing
 	var stateNow atomic.Int64
 	stateNow.Store(1)
 
-	store := newMockStoreQueries()
-	store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+	store := newMockView()
+	store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 		st := int(stateNow.Load())
 		flag := ldbuilders.NewFlagBuilder(flagKey).Version(st).Build()
 		sel := "s" + strconv.Itoa(st)
-		return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-			ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: flagKey, Item: sharedtest.FlagDesc(flag)}},
-			ldstoreimpl.Segments(): {},
-		}, subsystems.NewSelector(sel, st), nil
+		return dataview.Snapshot{Selector: dataview.Selector{State: sel, Version: st}, Flags: []dataview.Item{flagItem(flag)}}, nil
 	})
 
 	limiter := concurrency.New("t", concurrency.Params{MaxConcurrent: 1, MaxQueued: 1})
 	hold, ok := limiter.Acquire(context.Background())
 	require.True(t, ok)
 
-	repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default(), isV2: true, initLimiter: limiter}
+	repo := &serverSideEnvStreamRepository{view: store, logger: slog.Default(), isV2: true, initLimiter: limiter}
 
 	// The client's basis "s9" never becomes current, so it needs a full basis both before and
 	// after the wait.
@@ -795,16 +754,13 @@ func TestStreamReplayQueuedFullBasisIsSerializedFromPostAdmissionRead(t *testing
 func TestStreamReplayPostAdmissionReadErrorReleasesSlot(t *testing.T) {
 	const flagKey = "flagkey"
 	var reads atomic.Int64
-	store := newMockStoreQueries()
-	store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+	store := newMockView()
+	store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 		if reads.Add(1) > 1 {
-			return nil, subsystems.NoSelector(), errors.New("store went away")
+			return dataview.Snapshot{}, errors.New("store went away")
 		}
 		flag := ldbuilders.NewFlagBuilder(flagKey).Version(1).Build()
-		return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-			ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: flagKey, Item: sharedtest.FlagDesc(flag)}},
-			ldstoreimpl.Segments(): {},
-		}, subsystems.NewSelector("s1", 1), nil
+		return dataview.Snapshot{Selector: dataview.Selector{State: "s1", Version: 1}, Flags: []dataview.Item{flagItem(flag)}}, nil
 	})
 
 	limiter := concurrency.New("t", concurrency.Params{MaxConcurrent: 1, MaxQueued: 1})
@@ -813,7 +769,7 @@ func TestStreamReplayPostAdmissionReadErrorReleasesSlot(t *testing.T) {
 
 	var closed atomic.Bool
 	ctx := context.WithValue(context.Background(), closeConnectionKey{}, func() { closed.Store(true) })
-	repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default(), isV2: true, initLimiter: limiter}
+	repo := &serverSideEnvStreamRepository{view: store, logger: slog.Default(), isV2: true, initLimiter: limiter}
 	eventCh := repo.ReplayWithContext(ctx, "", "s9")
 	deadline := time.Now().Add(2 * time.Second)
 	for limiter.Stats().Waiting != 1 {
@@ -853,8 +809,8 @@ func TestStreamReplayCurrentBasisIsUpToDateDespiteConcurrentStaleRead(t *testing
 	var mu sync.Mutex
 	state := 0
 
-	store := newMockStoreQueries()
-	store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+	store := newMockView()
+	store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 		mu.Lock()
 		state++
 		s := state
@@ -870,12 +826,9 @@ func TestStreamReplayCurrentBasisIsUpToDateDespiteConcurrentStaleRead(t *testing
 		}
 		flag := ldbuilders.NewFlagBuilder(flagKey).Version(s).Build()
 		sel := "s" + strconv.Itoa(s)
-		return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-			ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: flagKey, Item: sharedtest.FlagDesc(flag)}},
-			ldstoreimpl.Segments(): {},
-		}, subsystems.NewSelector(sel, s), nil
+		return dataview.Snapshot{Selector: dataview.Selector{State: sel, Version: s}, Flags: []dataview.Item{flagItem(flag)}}, nil
 	})
-	repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default(), isV2: true}
+	repo := &serverSideEnvStreamRepository{view: store, logger: slog.Default(), isV2: true}
 
 	// Client A reconnects with no basis; its read (state s1) blocks in flight.
 	chA := repo.ReplayWithContext(context.Background(), "", "")

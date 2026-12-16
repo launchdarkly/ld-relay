@@ -29,7 +29,7 @@ func (p evaluatorDataProvider) GetFeatureFlag(key string) *ldmodel.FeatureFlag {
 	}
 	flag, err := item.Flag()
 	if err != nil {
-		p.logger.Error("cannot parse flag for evaluation", "error", err)
+		p.logger.Error("cannot parse flag for evaluation; treating it as absent", "key", key, "error", err)
 		return nil
 	}
 	return flag
@@ -42,7 +42,7 @@ func (p evaluatorDataProvider) GetSegment(key string) *ldmodel.Segment {
 	}
 	segment, err := item.Segment()
 	if err != nil {
-		p.logger.Error("cannot parse segment for evaluation", "error", err)
+		p.logger.Error("cannot parse segment for evaluation; treating it as absent", "key", key, "error", err)
 		return nil
 	}
 	return segment

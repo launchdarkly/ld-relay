@@ -8,10 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/launchdarkly/go-jsonstream/v3/jwriter"
-
 	"github.com/launchdarkly/ld-relay/v9/internal/concurrency"
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/initwrite"
 	"github.com/launchdarkly/ld-relay/v9/internal/tracing"
 
@@ -22,9 +21,6 @@ import (
 	"github.com/launchdarkly/ld-relay/v9/config"
 
 	"github.com/launchdarkly/eventsource"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 )
 
 // defaultStreamSendTimeout is the per-delivery cap that applies when the provider has no
@@ -54,10 +50,11 @@ type serverSideEnvStreamProvider struct {
 	server   *eventsource.Server
 	channels []string
 	isV2     bool
+	logger   *slog.Logger
 }
 
 type serverSideEnvStreamRepository struct {
-	store  EnvStoreQueries
+	view   dataview.View
 	logger *slog.Logger
 	isV2   bool
 
@@ -188,37 +185,37 @@ var testHookSlowBasisClose atomic.Bool //nolint:gochecknoglobals // test-only se
 
 func (s *serverSideStreamProvider) RegisterV1(
 	credential credential.SDKCredential,
-	store EnvStoreQueries,
+	view dataview.View,
 	logger *slog.Logger,
 ) EnvStreamProvider {
 	if _, ok := credential.(config.SDKKey); !ok {
 		return nil
 	}
 	repo := &serverSideEnvStreamRepository{
-		store: store, logger: logger, isV2: false,
+		view: view, logger: logger, isV2: false,
 		initLimiter:  s.initLimiter,
 		initObserver: s.initObserver,
 	}
 	s.fdv1Server.Register(credential.String(), repo)
-	envStream := &serverSideEnvStreamProvider{server: s.fdv1Server, channels: []string{credential.String()}, isV2: false}
+	envStream := &serverSideEnvStreamProvider{server: s.fdv1Server, channels: []string{credential.String()}, isV2: false, logger: logger}
 	return envStream
 }
 
 func (s *serverSideStreamProvider) RegisterV2(
 	credential credential.SDKCredential,
-	store EnvStoreQueries,
+	view dataview.View,
 	logger *slog.Logger,
 ) EnvStreamProvider {
 	if _, ok := credential.(config.SDKKey); !ok {
 		return nil
 	}
 	repo := &serverSideEnvStreamRepository{
-		store: store, logger: logger, isV2: true,
+		view: view, logger: logger, isV2: true,
 		initLimiter:  s.initLimiter,
 		initObserver: s.initObserver,
 	}
 	s.fdv2Server.Register(credential.String(), repo)
-	envStream := &serverSideEnvStreamProvider{server: s.fdv2Server, channels: []string{credential.String()}, isV2: true}
+	envStream := &serverSideEnvStreamProvider{server: s.fdv2Server, channels: []string{credential.String()}, isV2: true, logger: logger}
 	return envStream
 }
 
@@ -229,52 +226,34 @@ func (s *serverSideStreamProvider) Close() {
 	})
 }
 
-func (e *serverSideEnvStreamProvider) Apply(changeSet subsystems.ChangeSet) {
-	switch changeSet.IntentCode() {
-	case subsystems.IntentTransferFull:
-		e.SetBasis(changeSet)
-	case subsystems.IntentTransferChanges:
-		e.ApplyDelta(changeSet)
+func (e *serverSideEnvStreamProvider) Apply(update dataview.Update) {
+	for _, event := range e.makeEvents(update) {
+		e.server.Publish(e.channels, event)
 	}
 }
 
-func (e *serverSideEnvStreamProvider) SetBasis(changeSet subsystems.ChangeSet) {
+func (e *serverSideEnvStreamProvider) makeEvents(update dataview.Update) []eventsource.Event {
 	if e.isV2 {
-		changes, selector := changeSet.Changes(), changeSet.Selector()
-		for _, event := range MakeEventsForSetBasis(changes, selector) {
-			e.server.Publish(e.channels, event)
+		if update.Intent == dataview.IntentFull {
+			return MakeEventsForSetBasis(update.Changes, update.Selector)
 		}
-	} else {
-		allData, err := changeSet.Collections()
-		if err != nil {
-			return
-		}
-		e.server.Publish(e.channels, MakeServerSidePutEvent(allData))
+		return MakeEventsForApplyDelta(update.Changes, update.Selector)
 	}
-}
-
-func (e *serverSideEnvStreamProvider) ApplyDelta(changeSet subsystems.ChangeSet) {
-	if e.isV2 {
-		changes, selector := changeSet.Changes(), changeSet.Selector()
-		for _, event := range MakeEventsForApplyDelta(changes, selector) {
-			e.server.Publish(e.channels, event)
-		}
-	} else {
-		allData, err := changeSet.Collections()
-		if err != nil {
-			return
-		}
-
-		for _, collection := range allData {
-			for _, item := range collection.Items {
-				if item.Item.Item == nil {
-					e.server.Publish(e.channels, MakeServerSideDeleteEvent(collection.Kind, item.Key, item.Item.Version))
-				} else {
-					e.server.Publish(e.channels, MakeServerSidePatchEvent(collection.Kind, item.Key, item.Item))
-				}
-			}
-		}
+	if update.Intent == dataview.IntentFull {
+		return []eventsource.Event{MakeServerSidePutEvent(update.Changes)}
 	}
+	events := make([]eventsource.Event, 0, len(update.Changes))
+	for _, change := range update.Changes {
+		if !isFDv1Kind(change.Kind) {
+			continue
+		}
+		if change.Deleted {
+			events = append(events, MakeServerSideDeleteEvent(change.Kind, change.Key, change.Version))
+			continue
+		}
+		events = append(events, MakeServerSidePatchEvent(change))
+	}
+	return events
 }
 
 func (e *serverSideEnvStreamProvider) InvalidateClientSideState() {}
@@ -318,7 +297,7 @@ func (r *serverSideEnvStreamRepository) ReplayWithContext(ctx context.Context, c
 
 func (r *serverSideEnvStreamRepository) replay(ctx context.Context, id string) chan eventsource.Event {
 	out := make(chan eventsource.Event)
-	if !r.store.IsInitialized() {
+	if !r.view.Initialized() {
 		// If the data store has never been populated, we won't send an initial event. This is desirable
 		// behavior because, if Relay is still waiting on flag data from LD, we want SDK clients to stay
 		// waiting on Relay; then once Relay gets a "put" event from the LD stream, it will broadcast that
@@ -348,7 +327,7 @@ func (r *serverSideEnvStreamRepository) replay(ctx context.Context, id string) c
 		// whether the client needs a full basis at all. The read that supplies the
 		// serialization occurs after the budget admits us, so time spent in the queue
 		// cannot make the payload old.
-		snapshot, selector, err := r.peek(ctx, id)
+		snapshot, err := r.peek(ctx, id)
 		if err != nil {
 			// Close the connection. Otherwise the stream stays open with no initial data, and the
 			// SDK stays uninitialized until the next flag change.
@@ -360,12 +339,12 @@ func (r *serverSideEnvStreamRepository) replay(ctx context.Context, id string) c
 		// An FDv2 client whose basis already agrees with the store gets a small up-to-date
 		// reply. That reply builds no payload, so it does not draw from the budget. The
 		// basis travels as the Last-Event-ID; see the note in HandlerV2.
-		if r.isV2 && id != "" && selector.IsDefined() && selector.State() == id {
+		if r.isV2 && isUpToDate(snapshot.Selector, id) {
 			if r.initObserver != nil {
 				r.initObserver.RecordUpToDate(false)
 			}
 			trace.SpanFromContext(ctx).AddEvent(tracing.EventInitUpToDate)
-			r.sendEvents(ctx, out, MakeEventsForUpToDate(selector))
+			r.sendEvents(ctx, out, MakeEventsForUpToDate(snapshot.Selector))
 			return
 		}
 
@@ -430,7 +409,7 @@ func (r *serverSideEnvStreamRepository) replay(ctx context.Context, id string) c
 			// the serialization itself, the same as before the limiter existed. (A client
 			// that misses a delta in that window becomes correct on its next full-basis
 			// transfer, not on the live stream.)
-			snapshot, selector, err = r.peek(ctx, id)
+			snapshot, err = r.peek(ctx, id)
 			if err != nil {
 				r.logger.Error("error getting all flags after admission; closing stream so the SDK reconnects", "error", err)
 				dspan.SetAttributes(tracing.InitOutcomeKey.String("read_error"))
@@ -441,14 +420,14 @@ func (r *serverSideEnvStreamRepository) replay(ctx context.Context, id string) c
 				closeConnection(ctx)
 				return
 			}
-			if r.isV2 && id != "" && selector.IsDefined() && selector.State() == id {
+			if r.isV2 && isUpToDate(snapshot.Selector, id) {
 				release()
 				dspan.SetAttributes(tracing.InitOutcomeKey.String("up_to_date"))
 				if r.initObserver != nil {
 					r.initObserver.RecordUpToDate(true)
 				}
 				reqSpan.AddEvent(tracing.EventInitUpToDate)
-				r.sendEvents(ctx, out, MakeEventsForUpToDate(selector))
+				r.sendEvents(ctx, out, MakeEventsForUpToDate(snapshot.Selector))
 				return
 			}
 
@@ -499,7 +478,7 @@ func (r *serverSideEnvStreamRepository) replay(ctx context.Context, id string) c
 
 		var events []eventsource.Event
 		if r.isV2 {
-			events = r.serializeBasisV2(ctx, id, snapshot, selector)
+			events = r.serializeBasisV2(ctx, id, snapshot)
 		} else {
 			events = r.serializePutV1(ctx, snapshot)
 		}
@@ -529,11 +508,10 @@ func (r *serverSideEnvStreamRepository) sendEvents(ctx context.Context, out chan
 	}
 }
 
-// peekResult is the store-read result that a single flight shares: the data set and its
-// selector.
-type peekResult struct {
-	snapshot map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor
-	selector subsystems.Selector
+// isUpToDate reports whether a client's basis names the state of the view. An undefined
+// selector names no state, so no basis matches it.
+func isUpToDate(selector dataview.Selector, basis string) bool {
+	return basis != "" && selector.Defined() && selector.State == basis
 }
 
 // peek reads the current data set and selector. It removes duplicate concurrent reads with
@@ -547,38 +525,25 @@ type peekResult struct {
 // of reconnects at the same basis, the usual condition after a restart, continues to share
 // one read. The result holds references to the stored data, not a serialized copy, so it
 // is cheap.
-func (r *serverSideEnvStreamRepository) peek(ctx context.Context, id string) (
-	map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor,
-	subsystems.Selector,
-	error,
-) {
+func (r *serverSideEnvStreamRepository) peek(ctx context.Context, id string) (dataview.Snapshot, error) {
 	data, err := tracing.SingleflightDo(ctx, &r.flightGroup, "snapshot:"+id, func() (interface{}, error) {
-		snapshot, selector, err := r.store.Snapshot()
-		if err != nil {
-			return nil, err
-		}
-		return peekResult{snapshot: snapshot, selector: selector}, nil
+		return r.view.Snapshot()
 	})
 	if err != nil {
-		return nil, subsystems.NoSelector(), err
+		return dataview.Snapshot{}, err
 	}
-	res := data.(peekResult)
-	return res.snapshot, res.selector, nil
+	return data.(dataview.Snapshot), nil
 }
 
 // serializePutV1 builds the FDv1 "put" event, which contains the full data set, from a
 // snapshot that was read before. A single flight removes duplicate work, so concurrent
 // reconnects share one serialization.
-func (r *serverSideEnvStreamRepository) serializePutV1(
-	ctx context.Context,
-	snapshot map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor,
-) []eventsource.Event {
+func (r *serverSideEnvStreamRepository) serializePutV1(ctx context.Context, snapshot dataview.Snapshot) []eventsource.Event {
 	data, _ := tracing.SingleflightDo(ctx, &r.flightGroup, "getReplayEventV1", func() (interface{}, error) {
-		allData := []ldstoretypes.Collection{
-			{Kind: ldstoreimpl.Features(), Items: removeDeleted(snapshot[ldstoreimpl.Features()])},
-			{Kind: ldstoreimpl.Segments(), Items: removeDeleted(snapshot[ldstoreimpl.Segments()])},
-		}
-		event := MakeServerSidePutEvent(allData)
+		items := make([]dataview.Item, 0, len(snapshot.Flags)+len(snapshot.Segments))
+		items = append(items, snapshot.Flags...)
+		items = append(items, snapshot.Segments...)
+		event := MakeServerSidePutEvent(items)
 		// The put event serializes its payload only when something reads it. Cause that
 		// serialization here, inside the single flight and while the budget slot is held.
 		// Then the slot accounts for the memory of the payload, and everyone in this flight
@@ -596,35 +561,14 @@ func (r *serverSideEnvStreamRepository) serializePutV1(
 func (r *serverSideEnvStreamRepository) serializeBasisV2(
 	ctx context.Context,
 	basis string,
-	snapshot map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor,
-	selector subsystems.Selector,
+	snapshot dataview.Snapshot,
 ) []eventsource.Event {
 	data, _ := tracing.SingleflightDo(ctx, &r.flightGroup, "getReplayEventV2:"+basis, func() (interface{}, error) {
-		changes := []subsystems.Change{}
-		kinds := map[ldstoretypes.DataKind]subsystems.ObjectKind{
-			ldstoreimpl.Features(): subsystems.FlagKind,
-			ldstoreimpl.Segments(): subsystems.SegmentKind,
-		}
-		for dataKind, objectKind := range kinds {
-			for _, item := range snapshot[dataKind] {
-				// A basis replaces the entire payload, so deleted or missing items are
-				// skipped to reduce its size.
-				if item.Item.Item == nil {
-					continue
-				}
-				writer := jwriter.NewWriter()
-				serializeItem(dataKind, item.Item, &writer)
-				changes = append(changes, subsystems.Change{
-					Action:  subsystems.ChangeTypePut,
-					Kind:    objectKind,
-					Key:     item.Key,
-					Version: item.Item.Version,
-					Object:  writer.Bytes(),
-				})
-			}
-		}
-		return MakeEventsForSetBasis(changes, selector), nil
+		items := make([]dataview.Item, 0, len(snapshot.Flags)+len(snapshot.Segments))
+		items = append(items, snapshot.Flags...)
+		items = append(items, snapshot.Segments...)
+		return MakeEventsForSetBasis(items, snapshot.Selector), nil
 	})
-	// The value is always a []eventsource.Event.
+	// The value is always a slice of events.
 	return data.([]eventsource.Event)
 }

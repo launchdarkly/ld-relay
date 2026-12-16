@@ -8,12 +8,10 @@ import (
 	"time"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/basictypes"
-	"github.com/launchdarkly/ld-relay/v9/internal/sharedtest"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldmodel"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 
 	helpers "github.com/launchdarkly/go-test-helpers/v3"
 	"github.com/stretchr/testify/assert"
@@ -64,10 +62,7 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 
 	t.Run("initial event", func(t *testing.T) {
 		store := makeMockStore([]ldmodel.FeatureFlag{testFlag1, testFlag2}, []ldmodel.Segment{testSegment1})
-		allData := []ldstoretypes.Collection{
-			{Kind: ldstoreimpl.Features(), Items: store.flags},
-			{Kind: ldstoreimpl.Segments(), Items: store.segments},
-		}
+		allData := append(append([]dataview.Item{}, store.flags...), store.segments...)
 
 		withStreamProvider(t, 0, func(sp StreamProvider) {
 			esp := sp.RegisterV1(validCredential, store, slog.Default())
@@ -83,10 +78,7 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 		testFlag1Deleted.Deleted = true
 		store := makeMockStore([]ldmodel.FeatureFlag{testFlag1Deleted, testFlag2}, []ldmodel.Segment{testSegment1})
 		storeWithoutDeleted := makeMockStore([]ldmodel.FeatureFlag{testFlag2}, []ldmodel.Segment{testSegment1})
-		allDataWithoutDeleted := []ldstoretypes.Collection{
-			{Kind: ldstoreimpl.Features(), Items: storeWithoutDeleted.flags},
-			{Kind: ldstoreimpl.Segments(), Items: storeWithoutDeleted.segments},
-		}
+		allDataWithoutDeleted := append(append([]dataview.Item{}, storeWithoutDeleted.flags...), storeWithoutDeleted.segments...)
 		withStreamProvider(t, 0, func(sp StreamProvider) {
 			esp := sp.RegisterV1(validCredential, store, slog.Default())
 			require.NotNil(t, esp)
@@ -110,9 +102,9 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 	})
 
 	t.Run("initial event - store error", func(t *testing.T) {
-		store := newMockStoreQueries()
-		store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
-			return nil, subsystems.NoSelector(), fakeError
+		store := newMockView()
+		store.setupSnapshotFn(func() (dataview.Snapshot, error) {
+			return dataview.Snapshot{}, fakeError
 		})
 
 		withStreamProvider(t, 0, func(sp StreamProvider) {
@@ -146,17 +138,10 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 				Finish(subsystems.NewSelector("state", 1))
 			require.NoError(t, err)
 
-			newData := []ldstoretypes.Collection{
-				{Kind: ldstoreimpl.Features(), Items: []ldstoretypes.KeyedItemDescriptor{
-					{Key: testFlag1.Key, Item: sharedtest.FlagDesc(testFlag1)},
-				}},
-				{Kind: ldstoreimpl.Segments(), Items: []ldstoretypes.KeyedItemDescriptor{
-					{Key: testSegment1.Key, Item: sharedtest.SegmentDesc(testSegment1)},
-				}},
-			}
+			newData := []dataview.Item{flagItem(testFlag1), segmentItem(testSegment1)}
 
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil),
-				func() { esp.Apply(*changeSet) },
+				func() { esp.Apply(toUpdate(changeSet)) },
 				MakeServerSideFlagsOnlyPutEvent(newData),
 			)
 		})
@@ -185,8 +170,8 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 			require.NoError(t, err)
 
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil),
-				func() { esp.Apply(*flagChangeSet) },
-				MakeServerSideFlagsOnlyPatchEvent(testFlag1.Key, sharedtest.FlagDesc(testFlag1)),
+				func() { esp.Apply(toUpdate(flagChangeSet)) },
+				MakeServerSideFlagsOnlyPatchEvent(flagItem(testFlag1)),
 			)
 
 			assert.NoError(t, changeSetBuilder.ExpectChanges())
@@ -197,7 +182,7 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 			require.NoError(t, err)
 
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil),
-				func() { esp.Apply(*segmentChangeSet) },
+				func() { esp.Apply(toUpdate(segmentChangeSet)) },
 				nil,
 			)
 
@@ -208,7 +193,7 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 				Finish(subsystems.NewSelector("state", 3))
 			require.NoError(t, err)
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil),
-				func() { esp.Apply(*deleteFlagChangeSet) },
+				func() { esp.Apply(toUpdate(deleteFlagChangeSet)) },
 				MakeServerSideFlagsOnlyDeleteEvent(testFlag1.Key, 2),
 			)
 
@@ -220,7 +205,7 @@ func TestStreamProviderServerSideFlagsOnly(t *testing.T) {
 			require.NoError(t, err)
 
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakeServerSideFlagsOnlyPutEvent(nil),
-				func() { esp.Apply(*deleteSegmentChangeSet) },
+				func() { esp.Apply(toUpdate(deleteSegmentChangeSet)) },
 				nil,
 			)
 		})
@@ -244,15 +229,12 @@ func TestFlagsOnlyReplayWithContextStopsWhenSubscriberCancels(t *testing.T) {
 	// stop sending promptly instead of blocking forever on a send that nobody will receive.
 	// This mirrors the equivalent test for serverSideEnvStreamRepository.
 	snapshotReturned := make(chan struct{}, 1)
-	store := newMockStoreQueries()
-	store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+	store := newMockView()
+	store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 		defer func() { snapshotReturned <- struct{}{} }()
-		return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-			ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: testFlag1.Key, Item: sharedtest.FlagDesc(testFlag1)}},
-			ldstoreimpl.Segments(): {},
-		}, subsystems.NoSelector(), nil
+		return dataview.Snapshot{Flags: []dataview.Item{flagItem(testFlag1)}}, nil
 	})
-	repo := &serverSideFlagsOnlyEnvStreamRepository{store: store, logger: slog.Default()}
+	repo := &serverSideFlagsOnlyEnvStreamRepository{view: store, logger: slog.Default()}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	eventCh := repo.ReplayWithContext(ctx, "", "")
@@ -281,15 +263,15 @@ func TestServerSideFlagsOnlyReplayHandlesStoreThatBecomesUninitialized(t *testin
 	// nil panics and takes down the connection's goroutine. The replay must instead send no event
 	// and close the channel, which is the same outcome as an uninitialized store.
 	var calls atomic.Int32
-	store := newMockStoreQueries()
+	store := newMockView()
 	store.setupIsInitializedFn(func() bool {
 		return calls.Add(1) == 1
 	})
-	store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+	store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 		t.Error("snapshot must not run once the store reports uninitialized")
-		return nil, subsystems.NoSelector(), nil
+		return dataview.Snapshot{}, nil
 	})
-	repo := &serverSideFlagsOnlyEnvStreamRepository{store: store, logger: slog.Default()}
+	repo := &serverSideFlagsOnlyEnvStreamRepository{view: store, logger: slog.Default()}
 
 	eventCh := repo.ReplayWithContext(context.Background(), "", "")
 

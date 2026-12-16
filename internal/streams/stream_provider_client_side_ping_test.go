@@ -167,7 +167,7 @@ func TestStreamProviderAllClientSidePing(t *testing.T) {
 
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakePingEvent(),
 				func() {
-					esp.Apply(*changeSet)
+					esp.Apply(toUpdate(changeSet))
 				},
 				MakePingEvent(),
 			)
@@ -200,7 +200,7 @@ func TestStreamProviderAllClientSidePing(t *testing.T) {
 			assert.NoError(t, changeSetBuilder.ExpectChanges())
 
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakePingEvent(),
-				func() { esp.Apply(*changeSet) },
+				func() { esp.Apply(toUpdate(changeSet)) },
 				MakePingEvent(),
 			)
 
@@ -210,7 +210,7 @@ func TestStreamProviderAllClientSidePing(t *testing.T) {
 			assert.NoError(t, err)
 
 			verifyHandlerUpdateEvent(t, sp, validCredential, MakePingEvent(),
-				func() { esp.Apply(*segmentChangeSet) },
+				func() { esp.Apply(toUpdate(segmentChangeSet)) },
 				MakePingEvent(),
 			)
 		})

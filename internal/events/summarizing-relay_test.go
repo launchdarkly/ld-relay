@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
 
 	"github.com/launchdarkly/ld-relay/v9/config"
 	"github.com/launchdarkly/ld-relay/v9/internal/basictypes"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	st "github.com/launchdarkly/ld-relay/v9/internal/sharedtest"
 	"github.com/launchdarkly/ld-relay/v9/internal/util"
 
@@ -68,8 +68,8 @@ func TestSummarizeEvents(t *testing.T) {
 					p.changeSetCh <- *changeSet
 
 					require.Eventually(t, func() bool {
-						item, err := p.wrapper.GetReadOnlyStore().Get(ldstoreimpl.Features(), ep.storedFlag.Key)
-						return err == nil && item.Item != nil
+						_, found, err := p.view.Get(dataview.KindFlag, ep.storedFlag.Key)
+						return err == nil && found
 					}, 100*time.Millisecond, time.Millisecond, "timed out waiting for flag to appear in store")
 				}
 

@@ -267,7 +267,7 @@ func TestSocketBusyStreamSurvivesPastMaxHold(t *testing.T) {
 				AddPut(subsystems.FlagKind, "f", version, mustFlagJSON(version)).
 				Finish(subsystems.NewSelector("s", version))
 			require.NoError(t, err)
-			esp.Apply(*cs)
+			esp.Apply(toUpdate(cs))
 			version++
 		}
 	}

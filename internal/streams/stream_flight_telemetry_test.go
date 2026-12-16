@@ -34,9 +34,9 @@ func TestReplayAnnotatesSubscriberSpanWithFlightTelemetry(t *testing.T) {
 		name string
 		repo eventsource.RepositoryWithContext
 	}{
-		{"server-side v1", &serverSideEnvStreamRepository{store: store, logger: slog.Default()}},
-		{"server-side v2", &serverSideEnvStreamRepository{store: store, logger: slog.Default(), isV2: true}},
-		{"server-side flags only", &serverSideFlagsOnlyEnvStreamRepository{store: store, logger: slog.Default()}},
+		{"server-side v1", &serverSideEnvStreamRepository{view: store, logger: slog.Default()}},
+		{"server-side v2", &serverSideEnvStreamRepository{view: store, logger: slog.Default(), isV2: true}},
+		{"server-side flags only", &serverSideFlagsOnlyEnvStreamRepository{view: store, logger: slog.Default()}},
 	}
 
 	for _, tc := range repos {

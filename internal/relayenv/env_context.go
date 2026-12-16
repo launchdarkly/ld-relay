@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/metrics"
 
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/launchdarkly/ld-relay/v9/config"
@@ -83,9 +83,9 @@ type EnvContext interface {
 	// includes only the operations Relay needs to do.
 	GetClient() sdks.LDClientContext
 
-	// GetStore returns the SDK data store instance for this environment. This is nil if initialization is not
-	// yet complete.
-	GetStore() subsystems.ReadOnlyDataStore
+	// GetView returns the view of this environment's flags and segments. It is never nil. Until the
+	// environment has data, the view is not initialized and holds no items.
+	GetView() dataview.View
 
 	// GetEvaluator returns an instance of the evaluation engine for evaluating feature flags in this environment.
 	// This is nil if initialization is not yet complete.
