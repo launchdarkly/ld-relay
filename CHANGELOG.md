@@ -2,6 +2,31 @@
 
 All notable changes to the LaunchDarkly Relay will be documented in this file. This project adheres to [Semantic Versioning](http://semver.org).
 
+## [9.3.1](https://github.com/launchdarkly/ld-relay/compare/v9.3.0...v9.3.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* Answer matching FDv2 polls with 304 before taking an initialization slot ([#980](https://github.com/launchdarkly/ld-relay/issues/980)) ([8e40e69](https://github.com/launchdarkly/ld-relay/commit/8e40e6985311e06f6a119a4b9a9f20d5f54d4ba6))
+* Give offline archive data no FDv2 selector ([#981](https://github.com/launchdarkly/ld-relay/issues/981)) ([dc2be21](https://github.com/launchdarkly/ld-relay/commit/dc2be217bd80f2add420a6ce214b2cd351a2c6e1))
+* Serve FDv2 polls when the store has data but no selector ([#979](https://github.com/launchdarkly/ld-relay/issues/979)) ([55d31e8](https://github.com/launchdarkly/ld-relay/commit/55d31e8aabc706be999679d4f28c315aa0c9d550))
+* Surface Redis Big Segment store transaction failures instead of skipping the patch ([#1032](https://github.com/launchdarkly/ld-relay/issues/1032)) ([dba246e](https://github.com/launchdarkly/ld-relay/commit/dba246efb510dc6efb05b999ebb524e0fdcdfdcc))
+* Update golang.org/x/net to v0.64.0 to address CVE-2026-97044 and CVE-2026-97047 ([#1034](https://github.com/launchdarkly/ld-relay/issues/1034)) ([66ef0e5](https://github.com/launchdarkly/ld-relay/commit/66ef0e5cabb0eeae59ad96e6580aa6462a08d34f))
+
+
+### SDK compatibility
+
+FDv2 SDKs need these minimum versions to initialize from data that the Relay Proxy serves without a selector:
+
+* Node.js server SDK 9.16.7
+* Flutter client SDK 4.22.1
+
+We recommend these versions, so that SDKs become ready as soon as an initializer returns data and polling keeps working after a 304:
+
+* Go server SDK 7.17.0
+* Python server SDK 9.21.1
+* Ruby server SDK 8.20.2
+
 ## [9.3.0](https://github.com/launchdarkly/ld-relay/compare/v9.2.0...v9.3.0) (2026-12-11)
 
 
