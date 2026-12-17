@@ -905,3 +905,62 @@ func TestStreamReplayCurrentBasisIsUpToDateDespiteConcurrentStaleRead(t *testing
 	close(releaseFirstRead)
 	drain(chA)
 }
+
+// The replay re-checks IsInitialized inside its flight, as the flags-only provider does. If the
+// store reports uninitialized there, after the check in replay passed, the replay sends nothing,
+// the same as for a store that was never initialized. Snapshot of an uninitialized store returns
+// an empty data set, and a put or basis built from it would tell the SDK every flag was deleted.
+func TestServerSideReplayHandlesStoreThatBecomesUninitialized(t *testing.T) {
+	for _, isV2 := range []bool{false, true} {
+		t.Run(map[bool]string{false: "fdv1", true: "fdv2"}[isV2], func(t *testing.T) {
+			var calls atomic.Int32
+			store := newMockStoreQueries()
+			store.setupIsInitializedFn(func() bool { return calls.Add(1) == 1 })
+			store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+				t.Error("snapshot must not run once the store reports uninitialized")
+				return nil, subsystems.NoSelector(), nil
+			})
+			repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default(), isV2: isV2}
+
+			eventCh := repo.ReplayWithContext(context.Background(), "", "")
+
+			_, ok, closed := helpers.TryReceive(eventCh, time.Second)
+			assert.False(t, ok, "replay delivered an event even though the store was uninitialized")
+			assert.True(t, closed, "replay did not close the channel")
+		})
+	}
+}
+
+// The replay reads the store again after it waits for a delivery slot. A store that reports
+// uninitialized at that read must also produce no event, and the slot must go back to the budget.
+func TestServerSideReplayHandlesStoreThatBecomesUninitializedWhileQueued(t *testing.T) {
+	const flagKey = "flagkey"
+	var calls atomic.Int32
+	store := newMockStoreQueries()
+	// The first two checks (replay, then the first read) see data; the read after admission does not.
+	store.setupIsInitializedFn(func() bool { return calls.Add(1) <= 2 })
+	store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+		flag := ldbuilders.NewFlagBuilder(flagKey).Version(1).Build()
+		return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
+			ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: flagKey, Item: sharedtest.FlagDesc(flag)}},
+			ldstoreimpl.Segments(): {},
+		}, subsystems.NoSelector(), nil
+	})
+
+	// The only slot is held, so the replay must queue.
+	limiter := concurrency.New("t", concurrency.Params{MaxConcurrent: 1, MaxQueued: 1})
+	release, ok := limiter.Acquire(context.Background())
+	require.True(t, ok)
+
+	repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default(), initLimiter: limiter}
+	eventCh := repo.ReplayWithContext(context.Background(), "", "")
+
+	require.Eventually(t, func() bool { return limiter.Stats().Waiting == 1 }, 2*time.Second, time.Millisecond)
+	release()
+
+	_, ok, closed := helpers.TryReceive(eventCh, 2*time.Second)
+	assert.False(t, ok, "replay delivered an event even though the store was uninitialized")
+	assert.True(t, closed, "replay did not close the channel")
+	require.Eventually(t, func() bool { return limiter.Stats().Held == 0 }, 2*time.Second, time.Millisecond,
+		"the replay did not return its slot")
+}

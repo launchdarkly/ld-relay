@@ -348,12 +348,18 @@ func (r *serverSideEnvStreamRepository) replay(ctx context.Context, id string) c
 		// whether the client needs a full basis at all. The read that supplies the
 		// serialization occurs after the budget admits us, so time spent in the queue
 		// cannot make the payload old.
-		snapshot, selector, err := r.peek(ctx, id)
+		snapshot, selector, initialized, err := r.peek(ctx, id)
 		if err != nil {
 			// Close the connection. Otherwise the stream stays open with no initial data, and the
 			// SDK stays uninitialized until the next flag change.
 			r.logger.Error("error getting all flags; closing stream so the SDK reconnects", "error", err)
 			closeConnection(ctx)
+			return
+		}
+		if !initialized {
+			// The store reported uninitialized inside the flight. Send nothing, the same as the
+			// check above. A basis built from an uninitialized store would be empty and would tell
+			// the SDK that every flag was deleted.
 			return
 		}
 
@@ -430,7 +436,7 @@ func (r *serverSideEnvStreamRepository) replay(ctx context.Context, id string) c
 			// the serialization itself, the same as before the limiter existed. (A client
 			// that misses a delta in that window becomes correct on its next full-basis
 			// transfer, not on the live stream.)
-			snapshot, selector, err = r.peek(ctx, id)
+			snapshot, selector, initialized, err = r.peek(ctx, id)
 			if err != nil {
 				r.logger.Error("error getting all flags after admission; closing stream so the SDK reconnects", "error", err)
 				dspan.SetAttributes(tracing.InitOutcomeKey.String("read_error"))
@@ -439,6 +445,12 @@ func (r *serverSideEnvStreamRepository) replay(ctx context.Context, id string) c
 				}
 				release()
 				closeConnection(ctx)
+				return
+			}
+			if !initialized {
+				// The store reported uninitialized after the wait; see the first read.
+				release()
+				dspan.SetAttributes(tracing.InitOutcomeKey.String("uninitialized"))
 				return
 			}
 			if r.isV2 && id != "" && selector.IsDefined() && selector.State() == id {
@@ -530,10 +542,11 @@ func (r *serverSideEnvStreamRepository) sendEvents(ctx context.Context, out chan
 }
 
 // peekResult is the store-read result that a single flight shares: the data set and its
-// selector.
+// selector, or uninitialized when the store had no data set to read.
 type peekResult struct {
-	snapshot map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor
-	selector subsystems.Selector
+	snapshot      map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor
+	selector      subsystems.Selector
+	uninitialized bool
 }
 
 // peek reads the current data set and selector. It removes duplicate concurrent reads with
@@ -547,12 +560,21 @@ type peekResult struct {
 // of reconnects at the same basis, the usual condition after a restart, continues to share
 // one read. The result holds references to the stored data, not a serialized copy, so it
 // is cheap.
+//
+// initialized is false when the store is not initialized at the time of the read. replay
+// already checks this before it starts the producer; the check here, inside the flight, keeps
+// an uninitialized store from yielding an empty data set from Snapshot. The flags-only
+// provider makes the same check in its flight.
 func (r *serverSideEnvStreamRepository) peek(ctx context.Context, id string) (
-	map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor,
-	subsystems.Selector,
-	error,
+	snapshot map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor,
+	selector subsystems.Selector,
+	initialized bool,
+	err error,
 ) {
 	data, err := tracing.SingleflightDo(ctx, &r.flightGroup, "snapshot:"+id, func() (interface{}, error) {
+		if !r.store.IsInitialized() {
+			return peekResult{uninitialized: true}, nil
+		}
 		snapshot, selector, err := r.store.Snapshot()
 		if err != nil {
 			return nil, err
@@ -560,10 +582,13 @@ func (r *serverSideEnvStreamRepository) peek(ctx context.Context, id string) (
 		return peekResult{snapshot: snapshot, selector: selector}, nil
 	})
 	if err != nil {
-		return nil, subsystems.NoSelector(), err
+		return nil, subsystems.NoSelector(), false, err
 	}
 	res := data.(peekResult)
-	return res.snapshot, res.selector, nil
+	if res.uninitialized {
+		return nil, subsystems.NoSelector(), false, nil
+	}
+	return res.snapshot, res.selector, true, nil
 }
 
 // serializePutV1 builds the FDv1 "put" event, which contains the full data set, from a
