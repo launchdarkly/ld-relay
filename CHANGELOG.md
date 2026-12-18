@@ -2,6 +2,15 @@
 
 All notable changes to the LaunchDarkly Relay will be documented in this file. This project adheres to [Semantic Versioning](http://semver.org).
 
+## [9.3.2](https://github.com/launchdarkly/ld-relay/compare/v9.3.1...v9.3.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* Re-check IsInitialized inside the /all replay flight, matching /flags ([#1038](https://github.com/launchdarkly/ld-relay/issues/1038)) ([d7d7a4f](https://github.com/launchdarkly/ld-relay/commit/d7d7a4f503ade78b4a1b45d765f0773da677c2bb))
+* Stop a removed environment from polling big segments or sending stream updates ([#935](https://github.com/launchdarkly/ld-relay/issues/935)) ([ac70351](https://github.com/launchdarkly/ld-relay/commit/ac70351b7d66c7424741db049a928240d305bca0))
+* Update go-server-sdk to v7.23.2 ([#1040](https://github.com/launchdarkly/ld-relay/issues/1040)) ([970d572](https://github.com/launchdarkly/ld-relay/commit/970d5724f358a9a49302faf78cfedfd7c16c7ecb))
+
 ## [9.3.1](https://github.com/launchdarkly/ld-relay/compare/v9.3.0...v9.3.1) (2026-12-17)
 
 

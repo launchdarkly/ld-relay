@@ -2,4 +2,4 @@
 package version
 
 // Version is the package version
-const Version = "9.3.1" // {{ x-release-please-version }}
+const Version = "9.3.2" // {{ x-release-please-version }}
