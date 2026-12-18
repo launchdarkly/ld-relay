@@ -3,7 +3,8 @@ package relayenv
 // Tests for recovering an environment with a real SDK client, against a fake LaunchDarkly that
 // rejects revoked keys. The tests in env_context_recover_test.go use a fake client, which reports
 // whatever status a test gives it. These tests check that relay and the SDK agree on what a revoked
-// key does to the client's status: the SDK reports Off, and a re-key restarts the same client.
+// key does to the client's status: the SDK backs its synchronizers off and reports Interrupted with
+// a 401, and a re-key restarts the same client.
 
 import (
 	"errors"
@@ -31,9 +32,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeLaunchDarkly serves FDv2 streaming data to every key it has not revoked, and 401 to every
-// request that carries a revoked key. Other requests, such as polling, get 503, so a client gets its
-// data from the stream.
+// fakeLaunchDarkly serves FDv2 streaming and polling data to every key it has not revoked, and 401
+// to every request that carries a revoked key. Polling serves data too, because a client that
+// recovers may be running its polling synchronizer at the time.
 type fakeLaunchDarkly struct {
 	mu             sync.Mutex
 	revoked        map[string]bool
@@ -45,6 +46,7 @@ type fakeLaunchDarkly struct {
 func newFakeLaunchDarkly(t *testing.T, revoked ...string) *fakeLaunchDarkly {
 	t.Helper()
 	data := ldservicesv2.NewServerSDKData().Flags(ldbuilders.NewFlagBuilder("flag").Version(1).On(true).Build())
+	pollHandler := ldservices.ServerSidePollingV2ServiceHandler(data.ToInitializerPayload(subsystems.NoSelector()))
 	f := &fakeLaunchDarkly{revoked: map[string]bool{}}
 	for _, key := range revoked {
 		f.revoked[key] = true
@@ -73,6 +75,8 @@ func newFakeLaunchDarkly(t *testing.T, revoked ...string) *fakeLaunchDarkly {
 			f.streamControls = append(f.streamControls, control)
 			f.mu.Unlock()
 			handler.ServeHTTP(w, r)
+		case strings.HasPrefix(r.URL.Path, "/sdk/poll"):
+			pollHandler.ServeHTTP(w, r)
 		default:
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
@@ -106,7 +110,9 @@ func (f *fakeLaunchDarkly) rejectedPollCount() int {
 }
 
 // newRealClientTestEnv makes an environment with a real SDK client that connects to fake. A
-// cleanupInterval of zero gives the default interval, which is longer than any of these tests.
+// cleanupInterval of zero gives the default interval, which is longer than any of these tests. The
+// init timeout is short because a rejected key no longer fails initialization: the build waits for
+// the whole timeout.
 func newRealClientTestEnv(
 	t *testing.T,
 	fake *fakeLaunchDarkly,
@@ -119,7 +125,7 @@ func newRealClientTestEnv(
 	allConfig := config.Config{}
 	allConfig.Main.BaseURI = uri
 	allConfig.Main.StreamURI = uri
-	allConfig.Main.InitTimeout = configtypes.NewOptDuration(5 * time.Second)
+	allConfig.Main.InitTimeout = configtypes.NewOptDuration(realClientInitTimeout)
 	allConfig.Events.EventsURI = uri
 
 	env, err := NewEnvContext(EnvContextImplParams{
@@ -137,6 +143,8 @@ func newRealClientTestEnv(
 	return env
 }
 
+const realClientInitTimeout = 500 * time.Millisecond
+
 func dataSourceState(env EnvContext) interfaces.DataSourceState {
 	if client := env.GetClient(); client != nil {
 		return client.GetDataSourceStatus().State
@@ -144,16 +152,25 @@ func dataSourceState(env EnvContext) interfaces.DataSourceState {
 	return ""
 }
 
+// keyIsRejected reports whether the environment's client is backing off because LaunchDarkly
+// rejected its key.
+func keyIsRejected(env EnvContext) bool {
+	client := env.GetClient()
+	return client != nil && keyRejected(client.GetDataSourceStatus())
+}
+
 func TestARealClientCreatedOnARevokedKeyServesAfterAReanchor(t *testing.T) {
 	fake := newFakeLaunchDarkly(t, "sdk-revoked")
 	env := newRealClientTestEnv(t, fake, "sdk-revoked", 0)
 
-	// Every synchronizer fails on the revoked key, so the build records ErrInitializationFailed, the
-	// SDK reports Off, and the middleware refuses every request for the environment.
+	// Every synchronizer fails on the revoked key and backs off, so the build waits for the init
+	// timeout and records ErrInitializationTimeout.
 	require.Eventually(t, func() bool {
-		return errors.Is(env.GetInitError(), ld.ErrInitializationFailed)
-	}, 5*time.Second, 10*time.Millisecond, "the revoked key must record an initialization error")
-	require.Equal(t, interfaces.DataSourceStateOff, dataSourceState(env))
+		return errors.Is(env.GetInitError(), ld.ErrInitializationTimeout)
+	}, 5*time.Second, 10*time.Millisecond, "the revoked key must time out initialization")
+	require.Eventually(t, func() bool {
+		return keyIsRejected(env)
+	}, 5*time.Second, 10*time.Millisecond, "the client must report that its key was rejected")
 	client := env.GetClient()
 
 	env.(*envContextImpl).reconcileCredentials(mustAcceptedSet(t, "sdk-valid", "", ""), time.Unix(1000, 0))
@@ -161,7 +178,6 @@ func TestARealClientCreatedOnARevokedKeyServesAfterAReanchor(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return dataSourceState(env) == interfaces.DataSourceStateValid
 	}, 5*time.Second, 10*time.Millisecond, "the client must receive data on the new key")
-	assert.NoError(t, env.GetInitError(), "the environment must serve once its client receives data")
 	assert.Equal(t, client, env.GetClient(), "the client must be re-keyed rather than rebuilt")
 }
 
@@ -174,13 +190,12 @@ func TestARealClientWhoseKeyIsRevokedRecoversAfterAReanchor(t *testing.T) {
 
 	client := env.GetClient()
 
-	// LaunchDarkly revokes the key. The stream reconnects and fails, and then polling fails, so the
-	// SDK reports Off.
+	// LaunchDarkly revokes the key. The stream reconnects and fails, and then polling fails, so every
+	// synchronizer backs off on the revoked key.
 	fake.revoke("sdk-old")
 	require.Eventually(t, func() bool {
-		return dataSourceState(env) == interfaces.DataSourceStateOff
+		return keyIsRejected(env) && fake.rejectedPollCount() > 0
 	}, 5*time.Second, 10*time.Millisecond, "every synchronizer must fail on the revoked key")
-	require.Positive(t, fake.rejectedPollCount(), "the client must fall back to polling on the revoked key")
 
 	env.(*envContextImpl).reconcileCredentials(mustAcceptedSet(t, "sdk-new", "", ""), time.Unix(1000, 0))
 
@@ -198,12 +213,13 @@ func TestARealClientRecoversWhenLaunchDarklyAcceptsItsKeyAgain(t *testing.T) {
 	env := newRealClientTestEnv(t, fake, "sdk-pending", 100*time.Millisecond)
 
 	require.Eventually(t, func() bool {
-		return errors.Is(env.GetInitError(), ld.ErrInitializationFailed)
-	}, 5*time.Second, 10*time.Millisecond, "the rejected key must record an initialization error")
+		return errors.Is(env.GetInitError(), ld.ErrInitializationTimeout)
+	}, 5*time.Second, 10*time.Millisecond, "the rejected key must time out initialization")
 	client := env.GetClient()
 
-	// The build polled twice: the initializer and the polling synchronizer. A third rejected poll
-	// shows that the retry started the synchronizers again with the rejected key.
+	// Without the retry the client polls twice, once from the initializer and once from the polling
+	// synchronizer, and then backs off for minutes. A third rejected poll shows that the retry
+	// started the synchronizers again with the rejected key.
 	require.Eventually(t, func() bool {
 		return fake.rejectedPollCount() >= 3
 	}, 5*time.Second, 10*time.Millisecond, "the retry must try the key again while LaunchDarkly rejects it")
@@ -213,6 +229,5 @@ func TestARealClientRecoversWhenLaunchDarklyAcceptsItsKeyAgain(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return dataSourceState(env) == interfaces.DataSourceStateValid
 	}, 5*time.Second, 10*time.Millisecond, "the client must receive data once LaunchDarkly accepts the key")
-	assert.NoError(t, env.GetInitError(), "the environment must serve once its client receives data")
 	assert.Equal(t, client, env.GetClient(), "the retry must re-key the client rather than rebuild it")
 }

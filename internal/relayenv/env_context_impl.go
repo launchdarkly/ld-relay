@@ -771,14 +771,14 @@ func (c *envContextImpl) triggerCredentialChanges(now time.Time) {
 	}
 }
 
-// retryAnOffClient re-keys the client with the anchor it already has when its data system is off.
-// It runs on the cleanup ticker.
+// retryAnOffClient re-keys the client with the anchor it already has when its data system is off,
+// or when LaunchDarkly rejected its key. It runs on the cleanup ticker.
 //
-// Off means every synchronizer failed permanently, for example because LaunchDarkly rejected the
-// key. The SDK starts them again on any LDRelayApplySDKKey call, also one with the current key. So
-// a key that LaunchDarkly rejected and then accepts, for example a new key that it did not know
-// yet, takes effect within one cleanup interval. Without this, the client would try only once for
-// each key change.
+// When LaunchDarkly rejects the key with a 401 or 403, the SDK backs each synchronizer off for 5
+// minutes, doubling up to an hour, and reports Interrupted rather than Off. The SDK starts them
+// again at once on any LDRelayApplySDKKey call, also one with the current key. So a key that
+// LaunchDarkly rejected and then accepts, for example a new key that it did not know yet, takes
+// effect within one cleanup interval rather than after the SDK's backoff.
 //
 // It holds c.mu, as reanchor does, so a retry cannot run in the middle of a re-anchor.
 func (c *envContextImpl) retryAnOffClient() {
@@ -792,7 +792,7 @@ func (c *envContextImpl) retryAnOffClient() {
 	if status.State == interfaces.DataSourceStateValid {
 		c.offRetryLogged = false
 	}
-	if status.State != interfaces.DataSourceStateOff {
+	if status.State != interfaces.DataSourceStateOff && !keyRejected(status) {
 		return
 	}
 	anchor := c.keyRotator.AnchorKey()
@@ -820,6 +820,17 @@ func (c *envContextImpl) retryAnOffClient() {
 		"env", c.identifiers.GetDisplayName(),
 		"sdkKey", anchor.Masked(),
 		"lastError", status.LastError.String())
+}
+
+// keyRejected reports whether the data system is interrupted because LaunchDarkly rejected the SDK
+// key.
+func keyRejected(status interfaces.DataSourceStatus) bool {
+	if status.State != interfaces.DataSourceStateInterrupted ||
+		status.LastError.Kind != interfaces.DataSourceErrorKindErrorResponse {
+		return false
+	}
+	return status.LastError.StatusCode == http.StatusUnauthorized ||
+		status.LastError.StatusCode == http.StatusForbidden
 }
 
 func (c *envContextImpl) GetCredentials() []credential.SDKCredential {

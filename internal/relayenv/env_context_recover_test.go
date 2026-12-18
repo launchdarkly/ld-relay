@@ -9,6 +9,8 @@ package relayenv
 import (
 	"context"
 	"log/slog"
+	"net/http"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -383,7 +385,33 @@ func TestTheRetryAppliesTheKeyAgainWhileTheDataSystemIsOff(t *testing.T) {
 	assert.Equal(t, first, env.GetClient())
 }
 
-func TestTheRetryLeavesAClientAloneUnlessItsDataSystemIsOff(t *testing.T) {
+func TestTheRetryAppliesTheKeyAgainWhileLaunchDarklyRejectsIt(t *testing.T) {
+	// LaunchDarkly rejected the key, so the SDK backs its synchronizers off for minutes and reports
+	// Interrupted. Applying the key again starts them at once.
+	for _, statusCode := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(strconv.Itoa(statusCode), func(t *testing.T) {
+			factory := newRecordingClientFactory()
+			env := newRecoverTestEnv(t, factory)
+			impl := env.(*envContextImpl)
+
+			first := factory.awaitInstalledClient(t, env, "timed out waiting for the initial client")
+			first.SetDataSourceStatus(interfaces.DataSourceStatus{
+				State: interfaces.DataSourceStateInterrupted,
+				LastError: interfaces.DataSourceErrorInfo{
+					Kind:       interfaces.DataSourceErrorKindErrorResponse,
+					StatusCode: statusCode,
+				},
+			})
+			anchor := env.GetAnchorKey()
+
+			impl.retryAnOffClient()
+			assert.Equal(t, []config.SDKKey{anchor}, first.SDKKeys(),
+				"the tick must apply the current key again while LaunchDarkly rejects it")
+		})
+	}
+}
+
+func TestTheRetryLeavesAClientAloneUnlessItsDataSystemIsOffOrItsKeyWasRejected(t *testing.T) {
 	// A client in any other state either has data or is still trying on its own. Re-keying it would
 	// make it restart a synchronizer that has not failed.
 	factory := newRecordingClientFactory()
@@ -391,14 +419,21 @@ func TestTheRetryLeavesAClientAloneUnlessItsDataSystemIsOff(t *testing.T) {
 	impl := env.(*envContextImpl)
 
 	first := factory.awaitInstalledClient(t, env, "timed out waiting for the initial client")
-	for _, state := range []interfaces.DataSourceState{
-		interfaces.DataSourceStateInitializing,
-		interfaces.DataSourceStateValid,
-		interfaces.DataSourceStateInterrupted,
+	for _, status := range []interfaces.DataSourceStatus{
+		{State: interfaces.DataSourceStateInitializing},
+		{State: interfaces.DataSourceStateValid},
+		{State: interfaces.DataSourceStateInterrupted},
+		{State: interfaces.DataSourceStateInterrupted, LastError: interfaces.DataSourceErrorInfo{
+			Kind: interfaces.DataSourceErrorKindErrorResponse, StatusCode: http.StatusServiceUnavailable,
+		}},
+		{State: interfaces.DataSourceStateInterrupted, LastError: interfaces.DataSourceErrorInfo{
+			Kind: interfaces.DataSourceErrorKindNetworkError,
+		}},
 	} {
-		first.SetDataSourceStatus(interfaces.DataSourceStatus{State: state})
+		first.SetDataSourceStatus(status)
 		impl.retryAnOffClient()
-		assert.Empty(t, first.SDKKeys(), "a client that is %s must not be re-keyed", state)
+		assert.Empty(t, first.SDKKeys(), "a client that is %s with last error %s must not be re-keyed",
+			status.State, status.LastError)
 	}
 }
 
