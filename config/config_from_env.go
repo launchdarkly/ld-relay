@@ -95,7 +95,7 @@ func LoadConfigFromEnvironmentBase(c *Config) ct.ValidationResult {
 				hostAndPort := strings.TrimPrefix(portStr, "tcp://")
 				fields := strings.Split(hostAndPort, ":")
 				c.Redis.Host = fields[0]
-				if len(fields) > 0 {
+				if len(fields) > 1 {
 					if err := c.Redis.Port.UnmarshalText([]byte(fields[1])); err != nil {
 						reader.AddError(ct.ValidationPath{"REDIS_PORT"}, err)
 					}

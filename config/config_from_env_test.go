@@ -268,6 +268,20 @@ func TestConfigFromEnvironmentFieldValidation(t *testing.T) {
 	})
 }
 
+func TestConfigFromEnvironmentRedisDockerPortWithoutPort(t *testing.T) {
+	testValidConfigVars(t, testDataValidConfig{
+		makeConfig: func(c *Config) {
+			c.Redis = RedisConfig{
+				URL: newOptURLAbsoluteMustBeValid("redis://redishost:6379"),
+			}
+		},
+		envVars: map[string]string{
+			"USE_REDIS":  "1",
+			"REDIS_PORT": "tcp://redishost",
+		},
+	})
+}
+
 func testValidConfigVars(t *testing.T, tdc testDataValidConfig) {
 	withEnvironment(tdc.envVars, func() {
 		var c Config
