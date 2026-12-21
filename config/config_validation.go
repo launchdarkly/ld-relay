@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"strconv"
 	"strings"
 
 	ct "github.com/launchdarkly/go-configtypes"
@@ -359,8 +361,9 @@ func normalizeRedisConfig(result *ct.ValidationResult, c *Config) {
 			host = defaultRedisHost
 		}
 		port := c.Redis.Port.GetOrElse(defaultRedisPort)
-		url, err := ct.NewOptURLAbsoluteFromString(fmt.Sprintf("redis://%s:%d", host, port))
-		if err != nil {
+		url, err := ct.NewOptURLAbsoluteFromString("redis://" + net.JoinHostPort(host, strconv.Itoa(port)))
+		// The host must be the whole URL host. Characters such as "@" or "/" change the URL structure.
+		if err != nil || url.Get().Hostname() != host {
 			result.AddError(nil, errRedisBadHostname)
 		}
 		c.Redis.URL = url

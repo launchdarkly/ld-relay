@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 
 var (
 	errObsoleteVariable = errors.New("this variable is no longer supported")
+	errRedisDockerPort  = errors.New(`must have the form "tcp://host:port"`)
 )
 
 func errObsoleteVariableWithReplacement(preferredName string) error {
@@ -91,12 +93,14 @@ func LoadConfigFromEnvironmentBase(c *Config) ct.ValidationResult {
 
 		if portStr != "" {
 			if strings.HasPrefix(portStr, "tcp://") {
-				// REDIS_PORT gets set to tcp://$docker_ip:6379 when linking to a Redis container
-				hostAndPort := strings.TrimPrefix(portStr, "tcp://")
-				fields := strings.Split(hostAndPort, ":")
-				c.Redis.Host = fields[0]
-				if len(fields) > 1 {
-					if err := c.Redis.Port.UnmarshalText([]byte(fields[1])); err != nil {
+				// REDIS_PORT gets set to tcp://$docker_ip:6379 when linking to a Redis container.
+				// Docker always sets both the host and the port, so other forms are an error.
+				host, port, err := net.SplitHostPort(strings.TrimPrefix(portStr, "tcp://"))
+				if err != nil || host == "" || port == "" {
+					reader.AddError(ct.ValidationPath{"REDIS_PORT"}, errRedisDockerPort)
+				} else {
+					c.Redis.Host = host
+					if err := c.Redis.Port.UnmarshalText([]byte(port)); err != nil {
 						reader.AddError(ct.ValidationPath{"REDIS_PORT"}, err)
 					}
 				}
