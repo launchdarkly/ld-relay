@@ -130,7 +130,7 @@ func (c *serverConn) writeRaw(kind websocket.MessageType, frame []byte) error {
 func (c *serverConn) welcome() error {
 	return c.writeJSON(wire.Welcome{
 		Type: wire.TypeWelcome, Version: 1,
-		Capabilities:        []string{wire.CapabilityMsgpack, wire.CapabilityBatchRefs},
+		Capabilities:        []string{wire.CapabilityMsgpack},
 		HeartbeatIntervalMs: 0,
 		Base:                "payload-1",
 	})
@@ -257,7 +257,7 @@ func TestHelloCarriesTheRootTheScopesAndTheirStates(t *testing.T) {
 	})
 
 	session, _ := startSession(t, streamURI, Params{
-		Capabilities: []string{wire.CapabilityBatchRefs, wire.CapabilityZstd},
+		Capabilities: []string{wire.CapabilityZstd},
 		RelayVersion: "9.0.0-rc.7",
 		InstanceID:   "instance-abc",
 	}, func() (string, []wire.HelloScope) {
@@ -274,7 +274,7 @@ func TestHelloCarriesTheRootTheScopesAndTheirStates(t *testing.T) {
 	assert.Equal(t, "sdk-env", hello.Root)
 	assert.Equal(t, "9.0.0-rc.7", hello.RelayVersion)
 	assert.Equal(t, "instance-abc", hello.InstanceID)
-	assert.Equal(t, []string{wire.CapabilityBatchRefs, wire.CapabilityZstd}, hello.Capabilities)
+	assert.Equal(t, []string{wire.CapabilityZstd}, hello.Capabilities)
 	assert.Equal(t, []wire.HelloScope{
 		{Key: "sdk-env"},
 		{Key: "sdk-viewA", State: "sel-1"},
@@ -616,6 +616,30 @@ func TestARefusedHandshakeReportsWhyWithoutConnecting(t *testing.T) {
 	assert.Contains(t, failure.Err.Error(), wire.GoodbyeRootNotEnvironmentWide)
 }
 
+// An error before the welcome is advisory. Only a goodbye ends the session, so the relay
+// keeps waiting and connects when the welcome follows.
+func TestAnErrorBeforeTheWelcomeDoesNotEndTheHandshake(t *testing.T) {
+	streamURI, _ := startServer(t, func(c *serverConn) {
+		if _, err := c.readHello(); err != nil {
+			return
+		}
+		if c.writeJSON(wire.ErrorMessage{
+			T:       wire.TypeError,
+			Code:    wire.ErrorInternal,
+			Message: "a dependency is slow",
+		}) != nil {
+			return
+		}
+		if c.welcome() != nil {
+			return
+		}
+		c.wait()
+	})
+
+	session, _ := startSession(t, streamURI, Params{})
+	expect[Connected](t, session)
+}
+
 // A goodbye is forwarded, because a close can carry news the caller needs to act on, such as
 // the root credential having been revoked.
 func TestAGoodbyeReachesTheConsumer(t *testing.T) {
@@ -712,7 +736,7 @@ func TestAMismatchedProtocolVersionIsNotAnEstablishedSession(t *testing.T) {
 			return
 		}
 		_ = c.writeJSON(map[string]any{
-			"type": "welcome", "version": 2,
+			"t": "welcome", "version": 2,
 			"capabilities": []string{"msgpack"}, "heartbeatIntervalMs": 0, "base": "payload-1",
 		})
 		c.wait()

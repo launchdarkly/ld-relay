@@ -384,8 +384,8 @@ func decodeType(t *testing.T, encoded []byte) string {
 }
 
 func TestHasCapability(t *testing.T) {
-	negotiated := []string{CapabilityMsgpack, CapabilityBatchRefs}
-	assert.True(t, HasCapability(negotiated, CapabilityBatchRefs))
+	negotiated := []string{CapabilityMsgpack}
+	assert.True(t, HasCapability(negotiated, CapabilityMsgpack))
 	assert.False(t, HasCapability(negotiated, CapabilityZstd))
 	assert.False(t, HasCapability(nil, CapabilityMsgpack))
 }

@@ -137,3 +137,15 @@ func TestReconnectPolicyTakesTheLongerOfAdviceAndTheExtendedCurve(t *testing.T) 
 	policy.unexpected()
 	assert.Equal(t, retryExtendedInitialDelay, nextDelay(t, policy))
 }
+
+// Jitter on the extended curve goes above its initial delay, never below it. Otherwise a fleet
+// that hits a configuration error together could return after half the initial delay.
+func TestReconnectPolicyNeverStartsTheExtendedCurveBelowItsInitialDelay(t *testing.T) {
+	clock := &fakeClock{t: time.Unix(1_000_000, 0)}
+	policy := newReconnectPolicy(
+		// The strategy's largest jitter, which halves the delay.
+		retry.WithJitter(func(limit time.Duration) time.Duration { return limit - 1 }),
+		retry.WithClock(clock.now))
+	policy.unexpected()
+	withinAdviceJitter(t, retryExtendedInitialDelay, nextDelay(t, policy))
+}
