@@ -360,10 +360,14 @@ func normalizeRedisConfig(result *ct.ValidationResult, c *Config) {
 		if host == "" {
 			host = defaultRedisHost
 		}
+		// Accept an IPv6 host with or without brackets. JoinHostPort adds the brackets.
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
+		}
 		port := c.Redis.Port.GetOrElse(defaultRedisPort)
 		url, err := ct.NewOptURLAbsoluteFromString("redis://" + net.JoinHostPort(host, strconv.Itoa(port)))
 		// The host must be the whole URL host. Characters such as "@" or "/" change the URL structure.
-		if err != nil || url.Get().Hostname() != host {
+		if err != nil || host == "" || url.Get().Hostname() != host {
 			result.AddError(nil, errRedisBadHostname)
 		}
 		c.Redis.URL = url

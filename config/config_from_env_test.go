@@ -314,26 +314,30 @@ func TestConfigFromEnvironmentRedisDockerPort(t *testing.T) {
 }
 
 func TestConfigFromEnvironmentRedisHost(t *testing.T) {
-	t.Run("accepts IPv6 host", func(t *testing.T) {
-		testValidConfigVars(t, testDataValidConfig{
-			makeConfig: func(c *Config) {
-				c.Redis = RedisConfig{
-					URL: newOptURLAbsoluteMustBeValid("redis://[::1]:6379"),
-				}
-			},
-			envVars: map[string]string{
-				"USE_REDIS":  "1",
-				"REDIS_HOST": "::1",
-			},
+	for _, host := range []string{"::1", "[::1]"} {
+		t.Run("accepts IPv6 host "+host, func(t *testing.T) {
+			testValidConfigVars(t, testDataValidConfig{
+				makeConfig: func(c *Config) {
+					c.Redis = RedisConfig{
+						URL: newOptURLAbsoluteMustBeValid("redis://[::1]:6379"),
+					}
+				},
+				envVars: map[string]string{
+					"USE_REDIS":  "1",
+					"REDIS_HOST": host,
+				},
+			})
 		})
-	})
+	}
 
-	t.Run("rejects host that changes the URL structure", func(t *testing.T) {
-		testInvalidConfigVars(t,
-			map[string]string{"USE_REDIS": "1", "REDIS_HOST": "user@redishost"},
-			"invalid Redis hostname",
-		)
-	})
+	for _, host := range []string{"user@redishost", "redishost/0", "[]"} {
+		t.Run("rejects host "+host, func(t *testing.T) {
+			testInvalidConfigVars(t,
+				map[string]string{"USE_REDIS": "1", "REDIS_HOST": host},
+				"invalid Redis hostname",
+			)
+		})
+	}
 }
 
 func testValidConfigVars(t *testing.T, tdc testDataValidConfig) {
