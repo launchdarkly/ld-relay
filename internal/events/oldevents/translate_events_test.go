@@ -1,10 +1,11 @@
 package oldevents
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 
-	st "github.com/launchdarkly/ld-relay/v9/internal/sharedtest"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"github.com/launchdarkly/go-sdk-common/v3/ldtime"
@@ -12,8 +13,6 @@ import (
 	ldevents "github.com/launchdarkly/go-sdk-events/v3"
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldbuilders"
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldmodel"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -224,12 +223,12 @@ func TestTranslateFeatureEvent(t *testing.T) {
 		t.Run(p.input, func(t *testing.T) {
 			fe := requireParsedEvent(t, p.input, FeatureEvent{}).(FeatureEvent)
 
-			var dataStore subsystems.DataStore
+			view := fakeView{initialized: true}
 			if p.flag.Key != "" {
-				dataStore = mockDataStore{flag: &p.flag}
+				view.flag = &p.flag
 			}
 
-			data, err := TranslateFeatureEvent(fe, p.schemaVersion, dataStore)
+			data, err := TranslateFeatureEvent(fe, p.schemaVersion, view)
 			require.NoError(t, err)
 			assert.Equal(t, p.expected, data)
 		})
@@ -255,13 +254,15 @@ func TestTranslateFeatureEventFailsFromDataStoreProblems(t *testing.T) {
 		},
 	}
 
-	t.Run("we need flag data but the store is unavailable", func(t *testing.T) {
+	t.Run("we need flag data but the view has no data yet", func(t *testing.T) {
 		for _, p := range allParams {
 			t.Run(p.input, func(t *testing.T) {
 				fe := requireParsedEvent(t, p.input, FeatureEvent{}).(FeatureEvent)
 
-				_, err := TranslateFeatureEvent(fe, p.schemaVersion, nil)
-				assert.Error(t, err)
+				evalData, err := TranslateFeatureEvent(fe, p.schemaVersion, fakeView{})
+				require.NoError(t, err, "the event is kept")
+				assert.False(t, evalData.RequireFullEvent, "no flag properties are filled in")
+				assert.Equal(t, fe.Key, evalData.Key)
 			})
 		}
 	})
@@ -272,10 +273,23 @@ func TestTranslateFeatureEventFailsFromDataStoreProblems(t *testing.T) {
 				fe := requireParsedEvent(t, p.input, FeatureEvent{}).(FeatureEvent)
 
 				fakeError := errors.New("sorry")
-				store := mockDataStore{err: fakeError}
+				view := fakeView{initialized: true, err: fakeError}
 
-				_, err := TranslateFeatureEvent(fe, p.schemaVersion, store)
+				_, err := TranslateFeatureEvent(fe, p.schemaVersion, view)
 				assert.Equal(t, fakeError, err)
+			})
+		}
+	})
+
+	t.Run("we need flag data but the flag does not parse", func(t *testing.T) {
+		for _, p := range allParams {
+			t.Run(p.input, func(t *testing.T) {
+				fe := requireParsedEvent(t, p.input, FeatureEvent{}).(FeatureEvent)
+
+				view := fakeView{initialized: true, raw: []byte(`{"key": 3}`)}
+
+				_, err := TranslateFeatureEvent(fe, p.schemaVersion, view)
+				assert.Error(t, err)
 			})
 		}
 	})
@@ -346,38 +360,34 @@ func TestTranslateCustomEvent(t *testing.T) {
 	assert.Equal(t, float64(1.5), data3.MetricValue)
 }
 
-type mockDataStore struct {
-	flag *ldmodel.FeatureFlag
-	err  error
+// fakeView holds at most one flag. It returns that flag for every key.
+type fakeView struct {
+	initialized bool
+	flag        *ldmodel.FeatureFlag
+	raw         []byte
+	err         error
 }
 
-func (s mockDataStore) Init([]ldstoretypes.Collection) error {
+func (v fakeView) Initialized() bool { return v.initialized }
+
+func (v fakeView) Snapshot() (dataview.Snapshot, error) {
 	panic("should not be called in tests")
 }
 
-func (s mockDataStore) Get(kind ldstoretypes.DataKind, key string) (ldstoretypes.ItemDescriptor, error) {
-	if s.err != nil {
-		return ldstoretypes.ItemDescriptor{}, s.err
+func (v fakeView) Get(kind dataview.Kind, key string) (dataview.Item, bool, error) {
+	if v.err != nil {
+		return dataview.Item{}, false, v.err
 	}
-	return st.FlagDesc(*s.flag), nil
+	raw := v.raw
+	if v.flag != nil {
+		raw, _ = json.Marshal(v.flag)
+	}
+	if raw == nil {
+		return dataview.Item{}, false, nil
+	}
+	return dataview.Item{Kind: kind, Key: key, Object: dataview.NewJSONObject(kind, raw)}, true, nil
 }
 
-func (s mockDataStore) GetAll(kind ldstoretypes.DataKind) ([]ldstoretypes.KeyedItemDescriptor, error) {
-	panic("should not be called in tests")
-}
-
-func (s mockDataStore) Upsert(kind ldstoretypes.DataKind, key string, item ldstoretypes.ItemDescriptor) (bool, error) {
-	panic("should not be called in tests")
-}
-
-func (s mockDataStore) IsInitialized() bool {
-	panic("should not be called in tests")
-}
-
-func (s mockDataStore) IsStatusMonitoringEnabled() bool {
-	panic("should not be called in tests")
-}
-
-func (s mockDataStore) Close() error {
+func (v fakeView) All(dataview.Kind) ([]dataview.Item, error) {
 	panic("should not be called in tests")
 }

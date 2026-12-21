@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
-	"github.com/launchdarkly/ld-relay/v9/internal/datadestination"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 
 	c "github.com/launchdarkly/ld-relay/v9/config"
 
@@ -44,7 +44,7 @@ type analyticsEventEndpointDispatcher struct {
 	remotePath                string
 	verbatimRelay             *eventVerbatimRelay
 	summarizingRelay          *eventSummarizingRelay
-	wrapper                   *datadestination.DataDestinationWrapper
+	view                      dataview.View
 	eventQueueCleanupInterval time.Duration
 	eventMetrics              EventMetrics
 	logger                    *slog.Logger
@@ -183,7 +183,7 @@ func (r *analyticsEventEndpointDispatcher) getSummarizingRelay() *eventSummarizi
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.summarizingRelay == nil {
-		r.summarizingRelay = newEventSummarizingRelay(r.config, r.httpConfig, r.authKey, r.wrapper,
+		r.summarizingRelay = newEventSummarizingRelay(r.config, r.httpConfig, r.authKey, r.view,
 			r.logger, r.remotePath, r.eventQueueCleanupInterval, r.eventMetrics)
 	}
 	return r.summarizingRelay
@@ -208,14 +208,14 @@ func NewEventDispatcher(
 	logger *slog.Logger,
 	config c.EventsConfig,
 	httpConfig httpconfig.HTTPConfig,
-	wrapper *datadestination.DataDestinationWrapper,
+	view dataview.View,
 	eventQueueCleanupInterval time.Duration, // normally zero to use the default; overridden in tests
 	eventMetrics EventMetrics,
 ) *EventDispatcher {
 	ep := &EventDispatcher{
 		analyticsEndpoints: map[basictypes.SDKKind]*analyticsEventEndpointDispatcher{
 			basictypes.ServerSDK: newAnalyticsEventEndpointDispatcher(sdkKey,
-				config, httpConfig, wrapper, logger, "/bulk", eventQueueCleanupInterval, eventMetrics),
+				config, httpConfig, view, logger, "/bulk", eventQueueCleanupInterval, eventMetrics),
 		},
 		diagnosticEndpoints: map[basictypes.SDKKind]*diagnosticEventEndpointDispatcher{
 			basictypes.ServerSDK: newDiagnosticEventEndpointDispatcher(config, httpConfig, logger, "/diagnostic"),
@@ -223,11 +223,11 @@ func NewEventDispatcher(
 	}
 	if mobileKey.Defined() {
 		ep.analyticsEndpoints[basictypes.MobileSDK] = newAnalyticsEventEndpointDispatcher(mobileKey,
-			config, httpConfig, wrapper, logger, "/mobile", eventQueueCleanupInterval, eventMetrics)
+			config, httpConfig, view, logger, "/mobile", eventQueueCleanupInterval, eventMetrics)
 		ep.diagnosticEndpoints[basictypes.MobileSDK] = newDiagnosticEventEndpointDispatcher(config, httpConfig, logger, "/mobile/events/diagnostic")
 	}
 	if envID.Defined() {
-		ep.analyticsEndpoints[basictypes.JSClientSDK] = newAnalyticsEventEndpointDispatcher(envID, config, httpConfig, wrapper, logger,
+		ep.analyticsEndpoints[basictypes.JSClientSDK] = newAnalyticsEventEndpointDispatcher(envID, config, httpConfig, view, logger,
 			"/events/bulk/"+string(envID), eventQueueCleanupInterval, eventMetrics)
 		ep.diagnosticEndpoints[basictypes.JSClientSDK] = newDiagnosticEventEndpointDispatcher(config, httpConfig, logger,
 			"/events/diagnostic/"+string(envID))
@@ -281,7 +281,7 @@ func newAnalyticsEventEndpointDispatcher(
 	authKey credential.SDKCredential,
 	config c.EventsConfig,
 	httpConfig httpconfig.HTTPConfig,
-	wrapper *datadestination.DataDestinationWrapper,
+	view dataview.View,
 	logger *slog.Logger,
 	remotePath string,
 	eventQueueCleanupInterval time.Duration,
@@ -292,7 +292,7 @@ func newAnalyticsEventEndpointDispatcher(
 		config:                    config,
 		httpClient:                httpConfig.Client(),
 		httpConfig:                httpConfig,
-		wrapper:                   wrapper,
+		view:                      view,
 		logger:                    logger,
 		remotePath:                remotePath,
 		eventQueueCleanupInterval: eventQueueCleanupInterval,

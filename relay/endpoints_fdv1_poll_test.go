@@ -12,6 +12,7 @@ import (
 	c "github.com/launchdarkly/ld-relay/v9/config"
 	"github.com/launchdarkly/ld-relay/v9/internal/concurrency"
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/middleware"
 	st "github.com/launchdarkly/ld-relay/v9/internal/sharedtest"
 	"github.com/launchdarkly/ld-relay/v9/internal/sharedtest/testclient"
@@ -23,8 +24,6 @@ import (
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
-
-	"go.opentelemetry.io/otel/codes"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -152,16 +151,15 @@ func TestFDv1PollLeavesOutDeletedItems(t *testing.T) {
 }
 
 func TestFDv1PollEtagTracksTheData(t *testing.T) {
-	flagAt := func(key string, version int) ldstoretypes.KeyedItemDescriptor {
-		flag := ldbuilders.NewFlagBuilder(key).Version(version).SingleVariation(ldvalue.Bool(true)).Build()
-		return ldstoretypes.KeyedItemDescriptor{Key: key, Item: ldstoretypes.ItemDescriptor{Version: version, Item: &flag}}
+	// The Etag reads only the key and the version, so the items have no object.
+	flagAt := func(key string, version int) dataview.Item {
+		return dataview.Item{Kind: dataview.KindFlag, Key: key, Version: version}
 	}
-	segmentAt := func(key string, version int) ldstoretypes.KeyedItemDescriptor {
-		segment := ldbuilders.NewSegmentBuilder(key).Version(version).Build()
-		return ldstoretypes.KeyedItemDescriptor{Key: key, Item: ldstoretypes.ItemDescriptor{Version: version, Item: &segment}}
+	segmentAt := func(key string, version int) dataview.Item {
+		return dataview.Item{Kind: dataview.KindSegment, Key: key, Version: version}
 	}
-	items := func(descriptors ...ldstoretypes.KeyedItemDescriptor) []ldstoretypes.KeyedItemDescriptor {
-		return descriptors
+	items := func(items ...dataview.Item) []dataview.Item {
+		return items
 	}
 
 	base := latestAllEtag(items(flagAt("a", 1), flagAt("b", 2)), items(segmentAt("s", 1)))
@@ -189,52 +187,35 @@ func TestFDv1PollEtagTracksTheData(t *testing.T) {
 	})
 }
 
-// TestSerializeErrorPathsInFDv1Poll reaches each branch that gives up on the payload. Each
-// must report the failure on the serialize span, send exactly one 500, and start no
-// response-write span.
-func TestSerializeErrorPathsInFDv1Poll(t *testing.T) {
+// TestFDv1PollLeavesOutStoreItemsOfTheWrongType checks that the FDv1 poll payload leaves out a store
+// item that is not a flag or a segment, and still serves the other items with a 200.
+func TestFDv1PollLeavesOutStoreItemsOfTheWrongType(t *testing.T) {
 	for _, params := range []struct {
-		name        string
-		collections []ldstoretypes.Collection
-		wantStatus  string
+		name string
+		kind ldstoretypes.DataKind
 	}{
-		{
-			name: "item under the flag kind is not a flag",
-			collections: []ldstoretypes.Collection{
-				{Kind: ldstoreimpl.Features(), Items: []ldstoretypes.KeyedItemDescriptor{wrongTypedItem("bad")}},
-			},
-			wantStatus: "error casting keyed item to feature flag",
-		},
-		{
-			name: "item under the segment kind is not a segment",
-			collections: []ldstoretypes.Collection{
-				{Kind: ldstoreimpl.Segments(), Items: []ldstoretypes.KeyedItemDescriptor{wrongTypedItem("bad")}},
-			},
-			wantStatus: "error casting keyed item to feature segment",
-		},
+		{name: "item under the flag kind is not a flag", kind: ldstoreimpl.Features()},
+		{name: "item under the segment kind is not a segment", kind: ldstoreimpl.Segments()},
 	} {
 		t.Run(params.name, func(t *testing.T) {
-			recorder := installSpanRecorder(t)
-
-			store := testclient.NewFakeStore(params.collections)
+			collections := []ldstoretypes.Collection{
+				{Kind: ldstoreimpl.Features(), Items: []ldstoretypes.KeyedItemDescriptor{liveFlag("good")}},
+				{Kind: ldstoreimpl.Segments(), Items: []ldstoretypes.KeyedItemDescriptor{}},
+			}
+			for i := range collections {
+				if collections[i].Kind == params.kind {
+					collections[i].Items = append(collections[i].Items, wrongTypedItem("bad"))
+				}
+			}
+			store := testclient.NewFakeStore(collections)
 			req := buildPreRoutedRequest("GET", nil, make(http.Header), nil, envWithStore(store))
-			w := &headerCountingResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+			w := httptest.NewRecorder()
 
 			pollLatestAllHandler(w, req)
 
-			assert.Equal(t, http.StatusInternalServerError, w.Code)
-			assert.Equal(t, 1, w.headerWrites, "the handler should send exactly one status")
-			assert.Zero(t, w.Body.Len(), "a failed serialization should send no payload")
-
-			spans := recorder.Ended()
-			serialize := requireSpan(t, spans, tracing.SpanSerializePayload)
-			assert.Equal(t, codes.Error, serialize.Status().Code)
-			assert.Equal(t, params.wantStatus, serialize.Status().Description)
-			assertRecordedError(t, serialize, params.wantStatus)
-
-			assert.Empty(t, spansNamed(spans, tracing.SpanWriteResponse),
-				"no response was written, so there should be no write span")
-			assert.Zero(t, countStarted(recorder.Started(), tracing.SpanWriteResponse))
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.Contains(t, w.Body.String(), `"good"`)
+			assert.NotContains(t, w.Body.String(), `"bad"`)
 		})
 	}
 }
@@ -372,8 +353,8 @@ func replaceDataWithOneFlag(t *testing.T, store *testclient.FakeStore, key strin
 	require.NoError(t, err)
 	store.Apply(*changeSet)
 
-	descriptor := ldstoretypes.KeyedItemDescriptor{Key: flag.Key, Item: ldstoretypes.ItemDescriptor{Version: 1, Item: &flag}}
-	return formatEtag(latestAllEtag([]ldstoretypes.KeyedItemDescriptor{descriptor}, nil))
+	item := dataview.Item{Kind: dataview.KindFlag, Key: flag.Key, Version: flag.Version}
+	return formatEtag(latestAllEtag([]dataview.Item{item}, nil))
 }
 
 // TestEnvironmentTTLAppliesOnlyToPHPEndpoints checks that the environment TTL adds an Expires

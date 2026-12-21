@@ -1,6 +1,8 @@
 package relay
 
 import (
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
+
 	"github.com/launchdarkly/go-jsonstream/v3/jwriter"
 	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
 )
@@ -70,12 +72,12 @@ func (p *fdv2PayloadWriter) endPutObject() {
 }
 
 // writePayloadTransferred appends a payload-transferred event carrying the selector.
-func (p *fdv2PayloadWriter) writePayloadTransferred(selector subsystems.Selector) {
+func (p *fdv2PayloadWriter) writePayloadTransferred(selector dataview.Selector) {
 	eventObj := p.events.Object()
 	eventObj.Name("event").String(string(subsystems.EventPayloadTransferred))
 	dataObj := eventObj.Name("data").Object()
-	dataObj.Name("state").String(selector.State())
-	dataObj.Name("version").Int(selector.Version())
+	dataObj.Name("state").String(selector.State)
+	dataObj.Name("version").Int(selector.Version)
 	dataObj.End()
 	eventObj.End()
 	p.eventCount++

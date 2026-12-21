@@ -4,21 +4,18 @@ import (
 	"context"
 	"crypto/sha1" //nolint:gosec // the hash is a cache validator, not a security control
 	"encoding/hex"
-	"errors"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 	"github.com/launchdarkly/ld-relay/v9/internal/middleware"
 	"github.com/launchdarkly/ld-relay/v9/internal/relayenv"
 	"github.com/launchdarkly/ld-relay/v9/internal/tracing"
 	"github.com/launchdarkly/ld-relay/v9/internal/util"
 
 	"github.com/launchdarkly/go-jsonstream/v3/jwriter"
-	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldmodel"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -34,8 +31,8 @@ const (
 
 // latestAllData is the live data set that the FDv1 poll serves, and the Etag that identifies it.
 type latestAllData struct {
-	flags    []ldstoretypes.KeyedItemDescriptor
-	segments []ldstoretypes.KeyedItemDescriptor
+	flags    []dataview.Item
+	segments []dataview.Item
 	etag     string
 }
 
@@ -53,7 +50,7 @@ func pollLatestAllHandler(w http.ResponseWriter, req *http.Request) {
 
 	// An FDv1 SDK takes any 200 reply as a complete data set. Before Relay has data, a 503
 	// keeps the SDK retrying, so it does not start with no flags.
-	if !env.GetStore().IsInitialized() {
+	if !env.GetView().Initialized() {
 		env.GetLogger().Debug("FDv1 poll received before the data store is initialized")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -121,7 +118,7 @@ func pollLatestAllHandler(w http.ResponseWriter, req *http.Request) {
 // offline mode its state does not change when the archive changes.
 func readLatestAllData(ctx context.Context, tr trace.Tracer, env relayenv.EnvContext) (latestAllData, error) {
 	_, storeSpan := tr.Start(ctx, tracing.SpanStoreSnapshot)
-	snapshot, _, err := env.GetStore().Snapshot()
+	snapshot, err := env.GetView().Snapshot()
 	if err != nil {
 		storeSpan.RecordError(err)
 		storeSpan.SetStatus(codes.Error, err.Error())
@@ -129,37 +126,22 @@ func readLatestAllData(ctx context.Context, tr trace.Tracer, env relayenv.EnvCon
 		env.GetLogger().Error("error reading feature store", "error", err)
 		return latestAllData{}, err
 	}
-	data := latestAllData{
-		flags:    liveItems(snapshot[ldstoreimpl.Features()]),
-		segments: liveItems(snapshot[ldstoreimpl.Segments()]),
-	}
+	data := latestAllData{flags: snapshot.Flags, segments: snapshot.Segments}
 	data.etag = latestAllEtag(data.flags, data.segments)
 	storeSpan.End()
 	return data, nil
 }
 
-// liveItems returns the items that are not deleted. A full data set has no use for the
-// placeholders of deleted items, and an FDv1 SDK reads a null item as invalid data.
-func liveItems(items []ldstoretypes.KeyedItemDescriptor) []ldstoretypes.KeyedItemDescriptor {
-	ret := make([]ldstoretypes.KeyedItemDescriptor, 0, len(items))
-	for _, item := range items {
-		if item.Item.Item != nil {
-			ret = append(ret, item)
-		}
-	}
-	return ret
-}
-
 // latestAllEtag hashes the key and version of each flag and segment. The store returns items
 // in no fixed order, so the hash input is sorted. A change to any item changes its version,
 // and a deletion removes its key, so either one changes the Etag.
-func latestAllEtag(flags, segments []ldstoretypes.KeyedItemDescriptor) string {
+func latestAllEtag(flags, segments []dataview.Item) string {
 	lines := make([]string, 0, len(flags)+len(segments))
 	for _, item := range flags {
-		lines = append(lines, "flag:"+item.Key+":"+strconv.Itoa(item.Item.Version))
+		lines = append(lines, "flag:"+item.Key+":"+strconv.Itoa(item.Version))
 	}
 	for _, item := range segments {
-		lines = append(lines, "segment:"+item.Key+":"+strconv.Itoa(item.Item.Version))
+		lines = append(lines, "segment:"+item.Key+":"+strconv.Itoa(item.Version))
 	}
 	slices.Sort(lines)
 	hash := sha1.Sum([]byte(strings.Join(lines, "\n"))) //nolint:gosec // a cache validator only
@@ -183,24 +165,8 @@ func buildLatestAllPayload(ctx context.Context, tr trace.Tracer, env relayenv.En
 
 	w := jwriter.NewWriter()
 	obj := w.Object()
-	flagsObj := obj.Name("flags").Object()
-	for _, item := range data.flags {
-		flag, ok := item.Item.Item.(*ldmodel.FeatureFlag)
-		if !ok {
-			return fail(errors.New("error casting keyed item to feature flag"))
-		}
-		ldmodel.MarshalFeatureFlagToJSONWriter(*flag, flagsObj.Name(item.Key))
-	}
-	flagsObj.End()
-	segmentsObj := obj.Name("segments").Object()
-	for _, item := range data.segments {
-		segment, ok := item.Item.Item.(*ldmodel.Segment)
-		if !ok {
-			return fail(errors.New("error casting keyed item to feature segment"))
-		}
-		ldmodel.MarshalSegmentToJSONWriter(*segment, segmentsObj.Name(item.Key))
-	}
-	segmentsObj.End()
+	writeItemsAsMap(obj.Name("flags"), data.flags)
+	writeItemsAsMap(obj.Name("segments"), data.segments)
 	obj.End()
 
 	if err := w.Error(); err != nil {

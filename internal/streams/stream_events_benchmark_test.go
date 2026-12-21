@@ -4,13 +4,9 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/launchdarkly/ld-relay/v9/internal/sharedtest"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 
-	"github.com/launchdarkly/go-jsonstream/v3/jwriter"
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldbuilders"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 )
 
 var benchmarkStringResult string // prevents computations from being optimized out of existence
@@ -25,54 +21,27 @@ func BenchmarkSerializePutEventWithManyFlags(b *testing.B) {
 	}
 }
 
-// Mirrors the work done by getReplayEventsV2 for a full data transfer: each item is
-// serialized to JSON, wrapped in a Change, and then the whole set is turned into
-// SSE events.
+// Mirrors the work done by serializeBasisV2 for a full data transfer: the items of a snapshot
+// become SSE events.
 func BenchmarkMakeEventsForSetBasisWithManyFlags(b *testing.B) {
 	allData := makeLargePutDataSet()
-	selector := subsystems.NewSelector("benchmark-state", 1)
+	selector := dataview.Selector{State: "benchmark-state", Version: 1}
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		var changes []subsystems.Change
-		for _, coll := range allData {
-			objectKind := subsystems.FlagKind
-			if coll.Kind == ldstoreimpl.Segments() {
-				objectKind = subsystems.SegmentKind
-			}
-			for _, item := range coll.Items {
-				writer := jwriter.NewWriter()
-				serializeItem(coll.Kind, item.Item, &writer)
-				changes = append(changes, subsystems.Change{
-					Action:  subsystems.ChangeTypePut,
-					Kind:    objectKind,
-					Key:     item.Key,
-					Version: item.Item.Version,
-					Object:  writer.Bytes(),
-				})
-			}
-		}
-		for _, event := range MakeEventsForSetBasis(changes, selector) {
+		events := MakeEventsForSetBasis(allData, selector)
+		for _, event := range events {
 			benchmarkStringResult = event.Data()
 		}
 	}
 }
 
-func makeLargePutDataSet() []ldstoretypes.Collection {
+func makeLargePutDataSet() []dataview.Item {
 	numFlags := 50
 	numRules := 20
 	numTargets := 2
 	numUsersInTarget := 20
-	allData := []ldstoretypes.Collection{
-		{
-			Kind:  ldstoreimpl.Features(),
-			Items: []ldstoretypes.KeyedItemDescriptor{},
-		},
-		{
-			Kind:  ldstoreimpl.Segments(),
-			Items: []ldstoretypes.KeyedItemDescriptor{},
-		},
-	}
+	var allData []dataview.Item
 
 	for i := 0; i < numFlags; i++ {
 		fb := ldbuilders.NewFlagBuilder(fmt.Sprintf("flag%d", i)).Version(1).On(true)
@@ -87,8 +56,7 @@ func makeLargePutDataSet() []ldstoretypes.Collection {
 			}
 			fb.AddTarget(t, userKeys...)
 		}
-		flag := fb.Build()
-		allData[0].Items = append(allData[0].Items, ldstoretypes.KeyedItemDescriptor{Key: flag.Key, Item: sharedtest.FlagDesc(flag)})
+		allData = append(allData, flagItem(fb.Build()))
 	}
 
 	return allData

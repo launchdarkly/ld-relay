@@ -53,7 +53,7 @@ func TestPingStreamJitterDelaysPings(t *testing.T) {
 		}).AddPut(subsystems.FlagKind, testFlag1.Key, 1, testFlag1JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changes)
+		esp.Apply(toUpdate(changes))
 
 		// Should receive the ping after a delay
 		event := helpers.RequireValue(t, eventCh, jitterTime*2, "timed out waiting for delayed ping")
@@ -107,7 +107,7 @@ func TestPingStreamJitterCoalescesMultiplePings(t *testing.T) {
 		}).AddPut(subsystems.FlagKind, testFlag1.Key, 1, testFlag1JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 		time.Sleep(10 * time.Millisecond)
 
 		changeSet, err = subsystems.NewChangeSetBuilder().Start(subsystems.ServerIntent{
@@ -120,7 +120,7 @@ func TestPingStreamJitterCoalescesMultiplePings(t *testing.T) {
 		}).AddPut(subsystems.FlagKind, testFlag2.Key, 1, testFlag2JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 		time.Sleep(10 * time.Millisecond)
 
 		changeSet, err = subsystems.NewChangeSetBuilder().Start(subsystems.ServerIntent{
@@ -133,7 +133,7 @@ func TestPingStreamJitterCoalescesMultiplePings(t *testing.T) {
 		}).AddPut(subsystems.SegmentKind, testSegment1.Key, 1, testSegment1JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 		time.Sleep(10 * time.Millisecond)
 
 		changeSet, err = subsystems.NewChangeSetBuilder().Start(subsystems.ServerIntent{
@@ -146,7 +146,7 @@ func TestPingStreamJitterCoalescesMultiplePings(t *testing.T) {
 		}).AddPut(subsystems.SegmentKind, testSegment1.Key, 2, testSegment1JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 
 		// Should receive only ONE ping event after the jitter delay
 		event := helpers.RequireValue(t, eventCh, jitterTime*2, "timed out waiting for coalesced ping")
@@ -192,7 +192,7 @@ func TestPingStreamNoJitterSendsPingsImmediately(t *testing.T) {
 		}).AddPut(subsystems.FlagKind, testFlag1.Key, 1, testFlag1JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 
 		event := helpers.RequireValue(t, eventCh, 100*time.Millisecond, "timed out waiting for immediate ping")
 		elapsed := time.Since(start)
@@ -239,7 +239,7 @@ func TestPingStreamNoJitterSendsMultiplePings(t *testing.T) {
 		}).AddPut(subsystems.FlagKind, testFlag1.Key, 1, testFlag1JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 		expectEvent(t, eventCh, MakePingEvent())
 
 		changeSet, err = subsystems.NewChangeSetBuilder().Start(subsystems.ServerIntent{
@@ -252,7 +252,7 @@ func TestPingStreamNoJitterSendsMultiplePings(t *testing.T) {
 		}).AddPut(subsystems.FlagKind, testFlag2.Key, 1, testFlag2JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 		expectEvent(t, eventCh, MakePingEvent())
 
 		changeSet, err = subsystems.NewChangeSetBuilder().Start(subsystems.ServerIntent{
@@ -265,7 +265,7 @@ func TestPingStreamNoJitterSendsMultiplePings(t *testing.T) {
 		}).AddPut(subsystems.SegmentKind, testSegment1.Key, 1, testSegment1JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 		expectEvent(t, eventCh, MakePingEvent())
 	})
 }
@@ -303,7 +303,7 @@ func TestJSClientPingStreamJitter(t *testing.T) {
 		}).AddPut(subsystems.FlagKind, testFlag1.Key, 1, testFlag1JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 		time.Sleep(10 * time.Millisecond)
 
 		changeSet, err = subsystems.NewChangeSetBuilder().Start(subsystems.ServerIntent{
@@ -316,7 +316,7 @@ func TestJSClientPingStreamJitter(t *testing.T) {
 		}).AddPut(subsystems.FlagKind, testFlag2.Key, 1, testFlag2JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 
 		// Should receive only ONE ping event after the jitter delay
 		event := helpers.RequireValue(t, eventCh, jitterTime*2, "timed out waiting for coalesced ping")
@@ -365,7 +365,7 @@ func TestServerSideStreamNoJitter(t *testing.T) {
 		}).AddPut(subsystems.FlagKind, testFlag2.Key, 1, testFlag2JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 
 		event = helpers.RequireValue(t, eventCh, 100*time.Millisecond, "timed out waiting for patch event")
 		elapsed := time.Since(start)
@@ -413,7 +413,7 @@ func TestPingStreamJitterSubsequentUpdatesAfterDelay(t *testing.T) {
 		}).AddPut(subsystems.FlagKind, testFlag1.Key, 1, testFlag1JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 
 		event1 := helpers.RequireValue(t, eventCh, jitterTime*2, "timed out waiting for first ping")
 		require.NotNil(t, event1)
@@ -433,7 +433,7 @@ func TestPingStreamJitterSubsequentUpdatesAfterDelay(t *testing.T) {
 		}).AddPut(subsystems.FlagKind, testFlag2.Key, 1, testFlag2JSON).
 			Finish(subsystems.NewSelector("state", 1))
 		require.NoError(t, err)
-		esp.Apply(*changeSet)
+		esp.Apply(toUpdate(changeSet))
 
 		event2 := helpers.RequireValue(t, eventCh, jitterTime*2, "timed out waiting for second ping")
 		elapsed := time.Since(start)

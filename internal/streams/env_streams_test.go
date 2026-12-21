@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/launchdarkly/ld-relay/v9/internal/credential"
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
 
 	"github.com/launchdarkly/ld-relay/v9/config"
 
@@ -28,9 +29,9 @@ type mockStreamProvider struct {
 type mockEnvStreamProvider struct {
 	parent         *mockStreamProvider
 	credential     credential.SDKCredential
-	store          EnvStoreQueries
-	allDataUpdates [][]subsystems.Change
-	itemUpdates    []subsystems.Change
+	store          dataview.View
+	allDataUpdates [][]dataview.Item
+	itemUpdates    []dataview.Item
 	clientSideUps  int
 	numHeartbeats  int
 	closed         bool
@@ -47,7 +48,7 @@ func (p *mockStreamProvider) HandlerV2(credential credential.SDKCredential) http
 
 func (p *mockStreamProvider) RegisterV1(
 	credential credential.SDKCredential,
-	store EnvStoreQueries,
+	store dataview.View,
 	_ *slog.Logger,
 ) EnvStreamProvider {
 	if reflect.TypeOf(credential) != reflect.TypeOf(p.credentialOfDesiredType) {
@@ -60,7 +61,7 @@ func (p *mockStreamProvider) RegisterV1(
 
 func (p *mockStreamProvider) RegisterV2(
 	credential credential.SDKCredential,
-	store EnvStoreQueries,
+	store dataview.View,
 	_ *slog.Logger,
 ) EnvStreamProvider {
 	if reflect.TypeOf(credential) != reflect.TypeOf(p.credentialOfDesiredType) {
@@ -73,12 +74,12 @@ func (p *mockStreamProvider) RegisterV2(
 
 func (p *mockStreamProvider) Close() {}
 
-func (e *mockEnvStreamProvider) Apply(changeSet subsystems.ChangeSet) {
-	switch changeSet.IntentCode() {
-	case subsystems.IntentTransferFull:
-		e.allDataUpdates = append(e.allDataUpdates, changeSet.Changes())
-	case subsystems.IntentTransferChanges:
-		e.itemUpdates = append(e.itemUpdates, changeSet.Changes()...)
+func (e *mockEnvStreamProvider) Apply(update dataview.Update) {
+	switch update.Intent {
+	case dataview.IntentFull:
+		e.allDataUpdates = append(e.allDataUpdates, update.Changes)
+	case dataview.IntentChanges:
+		e.itemUpdates = append(e.itemUpdates, update.Changes...)
 	}
 }
 
@@ -230,8 +231,8 @@ func TestSetBasisGoesToAllStreams(t *testing.T) {
 
 	es.RemoveCredential(sdkKey2)
 
-	es.Apply(*fdv2ChangeSet)
-	expected := [][]subsystems.Change{fdv2AllData}
+	es.Apply(fdv2Update)
+	expected := [][]dataview.Item{fdv2Update.Changes}
 
 	assert.Equal(t, expected, esp1.allDataUpdates)
 	assert.Equal(t, expected, esp1V2.allDataUpdates)
@@ -272,9 +273,10 @@ func TestApplyDeltaGoesToAllStreams(t *testing.T) {
 		Finish(subsystems.NewSelector("state", 1))
 	assert.NoError(t, err)
 
-	es.Apply(*changeSet)
-	expected := []subsystems.Change{
-		{Action: subsystems.ChangeTypePut, Kind: subsystems.FlagKind, Key: testFlag1.Key, Object: testFlag1JSON},
+	update := toUpdate(changeSet)
+	es.Apply(update)
+	expected := []dataview.Item{
+		update.Changes[0],
 	}
 
 	assert.Equal(t, expected, esp1.itemUpdates)

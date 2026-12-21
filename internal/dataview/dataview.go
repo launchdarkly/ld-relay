@@ -39,8 +39,8 @@ func (s Selector) Defined() bool {
 // The serialized form and the parsed form are both shared with every other reader of the same
 // object. Callers must treat both as read-only.
 type Object interface {
-	// Bytes returns the object's JSON. It returns an error if the object cannot be encoded.
-	Bytes() ([]byte, error)
+	// Bytes returns the object's JSON.
+	Bytes() []byte
 
 	// Item returns the object as an *ldmodel.FeatureFlag or an *ldmodel.Segment. It returns nil
 	// with no error for a kind that relay does not parse. It returns an error for JSON that the
@@ -115,7 +115,8 @@ const (
 )
 
 // Update is a set of changes to a view, in order. It is complete: a source sends an update only
-// after it has received all of it. A consumer applies an update as it is given.
+// after it has received all of it. A consumer applies an update as it is given. A full update
+// replaces all data, so it contains no deleted items.
 type Update struct {
 	Intent   Intent
 	Selector Selector

@@ -53,7 +53,7 @@ func storeWith() *testclient.FakeStore {
 }
 
 func viewOf(store subsystems.ReadOnlyDataStore) View {
-	return FromSDKStore(func() subsystems.ReadOnlyDataStore { return store })
+	return FromSDKStore(func() subsystems.ReadOnlyDataStore { return store }, slog.Default())
 }
 
 func TestSelectorIsDefinedOnlyWithAState(t *testing.T) {
@@ -65,7 +65,7 @@ func TestSelectorIsDefinedOnlyWithAState(t *testing.T) {
 func TestJSONObjectParsesOnFirstUseAndKeepsTheResult(t *testing.T) {
 	raw := flagJSON(testFlag)
 	object := NewJSONObject(KindFlag, raw)
-	assert.Equal(t, raw, mustBytes(t, object))
+	assert.Equal(t, raw, object.Bytes())
 
 	first, err := object.Item()
 	require.NoError(t, err)
@@ -84,7 +84,7 @@ func TestJSONObjectOfAnUnknownKindHasNoModel(t *testing.T) {
 	model, err := object.Item()
 	assert.NoError(t, err)
 	assert.Nil(t, model)
-	assert.Equal(t, []byte(`{"key":"c"}`), mustBytes(t, object), "the JSON is still served")
+	assert.Equal(t, []byte(`{"key":"c"}`), object.Bytes(), "the JSON is still served")
 }
 
 func TestJSONObjectThatDoesNotParseReturnsAnError(t *testing.T) {
@@ -94,8 +94,8 @@ func TestJSONObjectThatDoesNotParseReturnsAnError(t *testing.T) {
 
 func TestModelObjectSerializesTheModel(t *testing.T) {
 	flag := testFlag
-	object := newModelObject(&flag)
-	assert.JSONEq(t, string(flagJSON(testFlag)), string(mustBytes(t, object)))
+	object := mustModelObject(t, &flag)
+	assert.JSONEq(t, string(flagJSON(testFlag)), string(object.Bytes()))
 	model, err := object.Item()
 	require.NoError(t, err)
 	assert.Same(t, &flag, model)
@@ -103,8 +103,8 @@ func TestModelObjectSerializesTheModel(t *testing.T) {
 
 func TestItemReturnsItsModelByKind(t *testing.T) {
 	flag, segment := testFlag, testSegment
-	flagItem := Item{Kind: KindFlag, Key: flag.Key, Object: newModelObject(&flag)}
-	segmentItem := Item{Kind: KindSegment, Key: segment.Key, Object: newModelObject(&segment)}
+	flagItem := Item{Kind: KindFlag, Key: flag.Key, Object: mustModelObject(t, &flag)}
+	segmentItem := Item{Kind: KindSegment, Key: segment.Key, Object: mustModelObject(t, &segment)}
 
 	parsedFlag, err := flagItem.Flag()
 	require.NoError(t, err)
@@ -126,7 +126,7 @@ func TestItemReturnsItsModelByKind(t *testing.T) {
 }
 
 func TestSDKViewWithNoStoreIsEmptyAndNotInitialized(t *testing.T) {
-	view := FromSDKStore(func() subsystems.ReadOnlyDataStore { return nil })
+	view := FromSDKStore(func() subsystems.ReadOnlyDataStore { return nil }, slog.Default())
 	assert.False(t, view.Initialized())
 
 	snapshot, err := view.Snapshot()
@@ -144,7 +144,7 @@ func TestSDKViewWithNoStoreIsEmptyAndNotInitialized(t *testing.T) {
 
 func TestSDKViewFollowsTheStoreItIsGiven(t *testing.T) {
 	var store subsystems.ReadOnlyDataStore
-	view := FromSDKStore(func() subsystems.ReadOnlyDataStore { return store })
+	view := FromSDKStore(func() subsystems.ReadOnlyDataStore { return store }, slog.Default())
 	assert.False(t, view.Initialized())
 
 	store = storeWith()
@@ -163,7 +163,7 @@ func TestSDKViewSnapshotHasTheSelectorAndEveryItem(t *testing.T) {
 	assert.Equal(t, "flag1", flag.Key)
 	assert.Equal(t, 3, flag.Version)
 	assert.False(t, flag.Deleted)
-	assert.JSONEq(t, string(flagJSON(testFlag)), string(mustBytes(t, flag.Object)))
+	assert.JSONEq(t, string(flagJSON(testFlag)), string(flag.Object.Bytes()))
 
 	require.Len(t, snapshot.Segments, 1)
 	assert.Equal(t, KindSegment, snapshot.Segments[0].Kind)
@@ -278,35 +278,40 @@ func mustChangeSet(t *testing.T, intent subsystems.IntentCode, selector subsyste
 
 func TestUpdateFromChangeSetKeepsIntentSelectorAndOrder(t *testing.T) {
 	selector := subsystems.NewSelector("state-2", 2)
-	for _, tc := range []struct {
-		intent subsystems.IntentCode
-		want   Intent
-	}{
-		{subsystems.IntentTransferFull, IntentFull},
-		{subsystems.IntentTransferChanges, IntentChanges},
-	} {
-		update, ok := UpdateFromChangeSet(*mustChangeSet(t, tc.intent, selector))
-		require.True(t, ok)
-		assert.Equal(t, tc.want, update.Intent)
-		assert.Equal(t, Selector{State: "state-2", Version: 2}, update.Selector)
+	update, ok := UpdateFromChangeSet(*mustChangeSet(t, subsystems.IntentTransferChanges, selector))
+	require.True(t, ok)
+	assert.Equal(t, IntentChanges, update.Intent)
+	assert.Equal(t, Selector{State: "state-2", Version: 2}, update.Selector)
 
-		require.Len(t, update.Changes, 2)
-		put, del := update.Changes[0], update.Changes[1]
-		assert.Equal(t, KindFlag, put.Kind)
-		assert.Equal(t, "flag1", put.Key)
-		assert.Equal(t, 3, put.Version)
-		assert.False(t, put.Deleted)
-		assert.Equal(t, flagJSON(testFlag), mustBytes(t, put.Object), "the JSON is passed through unchanged")
-		flag, err := put.Flag()
-		require.NoError(t, err)
-		assert.True(t, flag.On)
+	require.Len(t, update.Changes, 2)
+	put, del := update.Changes[0], update.Changes[1]
+	assert.Equal(t, KindFlag, put.Kind)
+	assert.Equal(t, "flag1", put.Key)
+	assert.Equal(t, 3, put.Version)
+	assert.False(t, put.Deleted)
+	assert.Equal(t, flagJSON(testFlag), put.Object.Bytes(), "the JSON is passed through unchanged")
+	flag, err := put.Flag()
+	require.NoError(t, err)
+	assert.True(t, flag.On)
 
-		assert.Equal(t, KindSegment, del.Kind)
-		assert.Equal(t, "segment1", del.Key)
-		assert.Equal(t, 6, del.Version)
-		assert.True(t, del.Deleted)
-		assert.Nil(t, del.Object)
-	}
+	assert.Equal(t, KindSegment, del.Kind)
+	assert.Equal(t, "segment1", del.Key)
+	assert.Equal(t, 6, del.Version)
+	assert.True(t, del.Deleted)
+	assert.Nil(t, del.Object)
+}
+
+func TestUpdateFromChangeSetDropsDeletesFromAFullTransfer(t *testing.T) {
+	selector := subsystems.NewSelector("state-2", 2)
+	update, ok := UpdateFromChangeSet(*mustChangeSet(t, subsystems.IntentTransferFull, selector))
+	require.True(t, ok)
+	assert.Equal(t, IntentFull, update.Intent)
+	assert.Equal(t, Selector{State: "state-2", Version: 2}, update.Selector)
+
+	// The change set also deletes segment1. A full update replaces all data, so only the put stays.
+	require.Len(t, update.Changes, 1)
+	assert.Equal(t, "flag1", update.Changes[0].Key)
+	assert.False(t, update.Changes[0].Deleted)
 }
 
 func TestUpdateFromChangeSetIgnoresAChangeSetWithNoIntent(t *testing.T) {
@@ -353,14 +358,14 @@ func TestEvaluatorDataProviderTreatsBadItemsAsAbsent(t *testing.T) {
 		"a store error reads as absent")
 }
 
-func mustBytes(t *testing.T, object Object) []byte {
+func mustModelObject(t *testing.T, model any) Object {
 	t.Helper()
-	raw, err := object.Bytes()
-	require.NoError(t, err)
-	return raw
+	object, ok := newModelObject(model)
+	require.True(t, ok)
+	return object
 }
 
-func TestModelObjectOfAnUnknownTypeCannotBeEncoded(t *testing.T) {
-	_, err := newModelObject("not a model").Bytes()
-	assert.ErrorContains(t, err, "cannot encode")
+func TestModelObjectAcceptsOnlyFlagsAndSegments(t *testing.T) {
+	_, ok := newModelObject("not a model")
+	assert.False(t, ok)
 }

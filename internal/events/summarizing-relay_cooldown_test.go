@@ -61,8 +61,8 @@ func newTestSummarizingRelay(t *testing.T, server *httptest.Server, key config.S
 		FlushInterval: configtypes.NewOptDuration(time.Hour),
 	}
 	eventsConfig.EventsURI, _ = configtypes.NewOptURLAbsoluteFromString(server.URL)
-	wrapper, _ := makeDataDestinationWrapper()
-	return newEventSummarizingRelay(eventsConfig, httpConfig, key, wrapper, logger, "/bulk", 0, metrics)
+	view, _ := makeTestView(t)
+	return newEventSummarizingRelay(eventsConfig, httpConfig, key, view, logger, "/bulk", 0, metrics)
 }
 
 // useCooldownClock makes the summarizing relay's queues create trackers that read the given clock.

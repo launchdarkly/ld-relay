@@ -1,6 +1,8 @@
 package streams
 
 import (
+	"github.com/launchdarkly/ld-relay/v9/internal/dataview"
+
 	"context"
 	"errors"
 	"fmt"
@@ -12,9 +14,6 @@ import (
 	"time"
 
 	"github.com/launchdarkly/go-server-sdk-evaluation/v3/ldbuilders"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoreimpl"
-	"github.com/launchdarkly/go-server-sdk/v7/subsystems/ldstoretypes"
 
 	"net/http/httptest"
 
@@ -22,7 +21,6 @@ import (
 
 	"github.com/launchdarkly/ld-relay/v9/internal/concurrency"
 	"github.com/launchdarkly/ld-relay/v9/internal/initwrite"
-	"github.com/launchdarkly/ld-relay/v9/internal/sharedtest"
 	"github.com/launchdarkly/ld-relay/v9/internal/tracing"
 
 	"github.com/stretchr/testify/assert"
@@ -84,15 +82,12 @@ func newObserverRecorder() *deadlineRecorder {
 	return &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 }
 
-func observerStore(t *testing.T, state int) *mockStoreQueries {
+func observerStore(t *testing.T, state int) *mockView {
 	t.Helper()
-	store := newMockStoreQueries()
-	store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+	store := newMockView()
+	store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 		flag := ldbuilders.NewFlagBuilder("flagkey").Version(state).Build()
-		return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-			ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: "flagkey", Item: sharedtest.FlagDesc(flag)}},
-			ldstoreimpl.Segments(): {},
-		}, subsystems.NewSelector("s"+strconv.Itoa(state), state), nil
+		return dataview.Snapshot{Selector: dataview.Selector{State: "s" + strconv.Itoa(state), Version: state}, Flags: []dataview.Item{flagItem(flag)}}, nil
 	})
 	return store
 }
@@ -118,7 +113,7 @@ func TestStreamReplayReportsToInitObserver(t *testing.T) {
 		limiter := concurrency.New("t", concurrency.Params{MaxConcurrent: 1, MaxQueued: 0})
 		hold, _ := limiter.Acquire(context.Background())
 		defer hold()
-		repo := &serverSideEnvStreamRepository{store: observerStore(t, 1), logger: slog.Default(), isV2: true, initLimiter: limiter, initObserver: obs}
+		repo := &serverSideEnvStreamRepository{view: observerStore(t, 1), logger: slog.Default(), isV2: true, initLimiter: limiter, initObserver: obs}
 		drainReplay(t, repo.ReplayWithContext(context.Background(), "", "s9"))
 		assert.Equal(t, []string{"shed"}, waitForCalls(t, obs, 1))
 	})
@@ -126,7 +121,7 @@ func TestStreamReplayReportsToInitObserver(t *testing.T) {
 	t.Run("up-to-date without a wait", func(t *testing.T) {
 		obs := &fakeInitObserver{}
 		limiter := concurrency.New("t", concurrency.Params{MaxConcurrent: 1, MaxQueued: 1})
-		repo := &serverSideEnvStreamRepository{store: observerStore(t, 2), logger: slog.Default(), isV2: true, initLimiter: limiter, initObserver: obs}
+		repo := &serverSideEnvStreamRepository{view: observerStore(t, 2), logger: slog.Default(), isV2: true, initLimiter: limiter, initObserver: obs}
 		drainReplay(t, repo.ReplayWithContext(context.Background(), "", "s2"))
 		assert.Equal(t, []string{"up_to_date:false"}, waitForCalls(t, obs, 1))
 	})
@@ -134,7 +129,7 @@ func TestStreamReplayReportsToInitObserver(t *testing.T) {
 	t.Run("completed and connection_ended", func(t *testing.T) {
 		obs := &fakeInitObserver{}
 		limiter := concurrency.New("t", concurrency.Params{MaxConcurrent: 2, MaxQueued: 1})
-		repo := &serverSideEnvStreamRepository{store: observerStore(t, 1), logger: slog.Default(), isV2: true, initLimiter: limiter, initObserver: obs}
+		repo := &serverSideEnvStreamRepository{view: observerStore(t, 1), logger: slog.Default(), isV2: true, initLimiter: limiter, initObserver: obs}
 
 		// Completed: the test plays the handler role and flushes at end of batch.
 		iw := initwrite.WrapGated(newObserverRecorder(), 30*time.Second)
@@ -159,14 +154,11 @@ func TestStreamReplayReportsToInitObserver(t *testing.T) {
 		// wait, so the post-admission read takes the up-to-date path.
 		var stateNow atomic.Int64
 		stateNow.Store(1)
-		store := newMockStoreQueries()
-		store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+		store := newMockView()
+		store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 			st := int(stateNow.Load())
 			flag := ldbuilders.NewFlagBuilder("flagkey").Version(st).Build()
-			return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-				ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: "flagkey", Item: sharedtest.FlagDesc(flag)}},
-				ldstoreimpl.Segments(): {},
-			}, subsystems.NewSelector("s"+strconv.Itoa(st), st), nil
+			return dataview.Snapshot{Selector: dataview.Selector{State: "s" + strconv.Itoa(st), Version: st}, Flags: []dataview.Item{flagItem(flag)}}, nil
 		})
 
 		obs := &fakeInitObserver{}
@@ -174,7 +166,7 @@ func TestStreamReplayReportsToInitObserver(t *testing.T) {
 		hold, ok := limiter.Acquire(context.Background())
 		require.True(t, ok)
 
-		repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default(), isV2: true, initLimiter: limiter, initObserver: obs}
+		repo := &serverSideEnvStreamRepository{view: store, logger: slog.Default(), isV2: true, initLimiter: limiter, initObserver: obs}
 		eventCh := repo.ReplayWithContext(context.Background(), "", "s2")
 		deadline := time.Now().Add(2 * time.Second)
 		for limiter.Stats().Waiting != 1 {
@@ -193,16 +185,13 @@ func TestStreamReplayReportsToInitObserver(t *testing.T) {
 		// The first read decides that a full basis is needed; the refreshed read after
 		// admission fails.
 		var reads atomic.Int64
-		store := newMockStoreQueries()
-		store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+		store := newMockView()
+		store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 			if reads.Add(1) > 1 {
-				return nil, subsystems.NoSelector(), errors.New("store went away")
+				return dataview.Snapshot{}, errors.New("store went away")
 			}
 			flag := ldbuilders.NewFlagBuilder("flagkey").Version(1).Build()
-			return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-				ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: "flagkey", Item: sharedtest.FlagDesc(flag)}},
-				ldstoreimpl.Segments(): {},
-			}, subsystems.NewSelector("s1", 1), nil
+			return dataview.Snapshot{Selector: dataview.Selector{State: "s1", Version: 1}, Flags: []dataview.Item{flagItem(flag)}}, nil
 		})
 
 		obs := &fakeInitObserver{}
@@ -210,7 +199,7 @@ func TestStreamReplayReportsToInitObserver(t *testing.T) {
 		hold, ok := limiter.Acquire(context.Background())
 		require.True(t, ok)
 
-		repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default(), isV2: true, initLimiter: limiter, initObserver: obs}
+		repo := &serverSideEnvStreamRepository{view: store, logger: slog.Default(), isV2: true, initLimiter: limiter, initObserver: obs}
 		eventCh := repo.ReplayWithContext(context.Background(), "", "s9")
 		deadline := time.Now().Add(2 * time.Second)
 		for limiter.Stats().Waiting != 1 {
@@ -227,7 +216,7 @@ func TestStreamReplayReportsToInitObserver(t *testing.T) {
 	t.Run("deadline set errors are reported", func(t *testing.T) {
 		obs := &fakeInitObserver{}
 		limiter := concurrency.New("t", concurrency.Params{MaxConcurrent: 1, MaxQueued: 0})
-		repo := &serverSideEnvStreamRepository{store: observerStore(t, 1), logger: slog.Default(), isV2: true, initLimiter: limiter, initObserver: obs}
+		repo := &serverSideEnvStreamRepository{view: observerStore(t, 1), logger: slog.Default(), isV2: true, initLimiter: limiter, initObserver: obs}
 
 		// The test plays the handler role: after the producer begins the delivery, a
 		// write through the gated writer tries to arm the deadline and fails, and the
@@ -251,7 +240,7 @@ func TestStreamReplayDeliverySpanEndsOnceWithOutcome(t *testing.T) {
 	defer otel.SetTracerProvider(prev)
 
 	limiter := concurrency.New("t", concurrency.Params{MaxConcurrent: 2, MaxQueued: 1})
-	repo := &serverSideEnvStreamRepository{store: observerStore(t, 1), logger: slog.Default(), isV2: true, initLimiter: limiter}
+	repo := &serverSideEnvStreamRepository{view: observerStore(t, 1), logger: slog.Default(), isV2: true, initLimiter: limiter}
 
 	// A completed delivery: exactly one delivery span, with the completed outcome.
 	pctx, parent := tracing.Tracer().Start(context.Background(), "parent")
@@ -271,7 +260,7 @@ func TestStreamReplayDeliverySpanEndsOnceWithOutcome(t *testing.T) {
 	hold, _ := shedLimiter.Acquire(context.Background())
 	defer hold()
 	sctx, sparent := tracing.Tracer().Start(context.Background(), "shed-parent")
-	repo2 := &serverSideEnvStreamRepository{store: observerStore(t, 1), logger: slog.Default(), isV2: true, initLimiter: shedLimiter}
+	repo2 := &serverSideEnvStreamRepository{view: observerStore(t, 1), logger: slog.Default(), isV2: true, initLimiter: shedLimiter}
 	drainReplay(t, repo2.ReplayWithContext(sctx, "", "s9"))
 	sparent.End()
 	assert.Len(t, endedSpans(sr, tracing.SpanInitDelivery), 1, "a shed must not create a delivery span")
@@ -298,21 +287,18 @@ func TestStreamReplayUpToDateAfterWaitEventLandsOnTheRequestSpan(t *testing.T) {
 	// the queue, so the post-admission read takes the up-to-date path.
 	var stateNow atomic.Int64
 	stateNow.Store(1)
-	store := newMockStoreQueries()
-	store.setupSnapshotFn(func() (map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor, subsystems.Selector, error) {
+	store := newMockView()
+	store.setupSnapshotFn(func() (dataview.Snapshot, error) {
 		st := int(stateNow.Load())
 		flag := ldbuilders.NewFlagBuilder("flagkey").Version(st).Build()
-		return map[ldstoretypes.DataKind][]ldstoretypes.KeyedItemDescriptor{
-			ldstoreimpl.Features(): {ldstoretypes.KeyedItemDescriptor{Key: "flagkey", Item: sharedtest.FlagDesc(flag)}},
-			ldstoreimpl.Segments(): {},
-		}, subsystems.NewSelector("s"+strconv.Itoa(st), st), nil
+		return dataview.Snapshot{Selector: dataview.Selector{State: "s" + strconv.Itoa(st), Version: st}, Flags: []dataview.Item{flagItem(flag)}}, nil
 	})
 
 	limiter := concurrency.New("t", concurrency.Params{MaxConcurrent: 1, MaxQueued: 1})
 	hold, ok := limiter.Acquire(context.Background())
 	require.True(t, ok)
 
-	repo := &serverSideEnvStreamRepository{store: store, logger: slog.Default(), isV2: true, initLimiter: limiter}
+	repo := &serverSideEnvStreamRepository{view: store, logger: slog.Default(), isV2: true, initLimiter: limiter}
 	pctx, parent := tracing.Tracer().Start(context.Background(), "request-parent")
 	eventCh := repo.ReplayWithContext(pctx, "", "s2")
 	deadline := time.Now().Add(2 * time.Second)
