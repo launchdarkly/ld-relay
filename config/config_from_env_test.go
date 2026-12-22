@@ -268,6 +268,78 @@ func TestConfigFromEnvironmentFieldValidation(t *testing.T) {
 	})
 }
 
+func TestConfigFromEnvironmentRedisDockerPort(t *testing.T) {
+	t.Run("accepts IPv6 host", func(t *testing.T) {
+		testValidConfigVars(t, testDataValidConfig{
+			makeConfig: func(c *Config) {
+				c.Redis = RedisConfig{
+					URL: newOptURLAbsoluteMustBeValid("redis://[::1]:6400"),
+				}
+			},
+			envVars: map[string]string{
+				"USE_REDIS":  "1",
+				"REDIS_PORT": "tcp://[::1]:6400",
+			},
+		})
+	})
+
+	for _, value := range []string{
+		"tcp://",
+		"tcp://redishost",
+		"tcp://redishost:",
+		"tcp://:6400",
+		"tcp://redishost:6400:6401",
+		"tcp://::1",
+		"tcp://redishost/0",
+	} {
+		t.Run("rejects "+value, func(t *testing.T) {
+			testInvalidConfigVars(t,
+				map[string]string{"USE_REDIS": "1", "REDIS_PORT": value},
+				`REDIS_PORT: must have the form "tcp://host:port"`,
+			)
+		})
+	}
+
+	for _, value := range []string{
+		"tcp://redishost/0:6400",
+		"tcp://user@redishost:6400",
+	} {
+		t.Run("rejects "+value, func(t *testing.T) {
+			testInvalidConfigVars(t,
+				map[string]string{"USE_REDIS": "1", "REDIS_PORT": value},
+				"invalid Redis hostname",
+			)
+		})
+	}
+}
+
+func TestConfigFromEnvironmentRedisHost(t *testing.T) {
+	for _, host := range []string{"::1", "[::1]"} {
+		t.Run("accepts IPv6 host "+host, func(t *testing.T) {
+			testValidConfigVars(t, testDataValidConfig{
+				makeConfig: func(c *Config) {
+					c.Redis = RedisConfig{
+						URL: newOptURLAbsoluteMustBeValid("redis://[::1]:6379"),
+					}
+				},
+				envVars: map[string]string{
+					"USE_REDIS":  "1",
+					"REDIS_HOST": host,
+				},
+			})
+		})
+	}
+
+	for _, host := range []string{"user@redishost", "redishost/0", "[]"} {
+		t.Run("rejects host "+host, func(t *testing.T) {
+			testInvalidConfigVars(t,
+				map[string]string{"USE_REDIS": "1", "REDIS_HOST": host},
+				"invalid Redis hostname",
+			)
+		})
+	}
+}
+
 func testValidConfigVars(t *testing.T, tdc testDataValidConfig) {
 	withEnvironment(tdc.envVars, func() {
 		var c Config
