@@ -262,6 +262,21 @@ func NewHTTPEventPublisher(authKey credential.SDKCredential, httpConfig httpconf
 				}
 			}
 			ticker.Stop()
+		DrainLoop:
+			for {
+				select {
+				case e := <-inputQueue:
+					switch e := e.(type) {
+					case flush:
+						p.flush()
+					case eventBatch:
+						p.append(e)
+					}
+				default:
+					break DrainLoop
+				}
+			}
+			p.flush()
 			p.wg.Done()
 			break
 		}

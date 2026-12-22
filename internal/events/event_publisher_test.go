@@ -528,3 +528,24 @@ func TestHTTPEventPublisherInitialCapacityGrowsToCapacity(t *testing.T) {
 		m.In(t).Assert(uncompressed, m.JSONStrEqual(`["a","b","c"]`))
 	})
 }
+
+func TestHTTPEventPublisherCloseFlushesBufferedEvents(t *testing.T) {
+	mockLog := ldlogtest.NewMockLog()
+	defer mockLog.DumpIfTestFailed(t)
+	handler, requestsCh := httphelpers.RecordingHandler(httphelpers.HandlerWithStatus(202))
+	httphelpers.WithServer(handler, func(server *httptest.Server) {
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
+			OptionBaseURI(server.URL))
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"hello"`))
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"hello again"`))
+		publisher.Close()
+
+		r := helpers.RequireValue(t, requestsCh, time.Second)
+		assert.Equal(t, "/bulk", r.Request.URL.Path)
+		assert.Equal(t, string(testSDKKey), r.Request.Header.Get("Authorization"))
+
+		uncompressed, err := util.DecompressGzipData(r.Body)
+		assert.NoError(t, err)
+		m.In(t).Assert(uncompressed, m.JSONStrEqual(`["hello", "hello again"]`))
+	})
+}
