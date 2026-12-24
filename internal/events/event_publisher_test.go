@@ -549,3 +549,67 @@ func TestHTTPEventPublisherCloseFlushesBufferedEvents(t *testing.T) {
 		m.In(t).Assert(uncompressed, m.JSONStrEqual(`["hello", "hello again"]`))
 	})
 }
+
+// blockingEventMetrics holds up the publisher's event loop the first time it reports pending events.
+type blockingEventMetrics struct {
+	NoOpEventMetrics
+	once    sync.Once
+	blocked chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingEventMetrics) RecordPendingEvents(int) {
+	b.once.Do(func() {
+		close(b.blocked)
+		<-b.release
+	})
+}
+
+func TestHTTPEventPublisherCloseFlushesPublishesWaitingOnFullQueue(t *testing.T) {
+	mockLog := ldlogtest.NewMockLog()
+	defer mockLog.DumpIfTestFailed(t)
+	handler, requestsCh := httphelpers.RecordingHandler(httphelpers.HandlerWithStatus(202))
+	httphelpers.WithServer(handler, func(server *httptest.Server) {
+		metrics := &blockingEventMetrics{blocked: make(chan struct{}), release: make(chan struct{})}
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
+			OptionBaseURI(server.URL), OptionEventMetrics{EventMetrics: metrics})
+
+		// With the event loop held up, fill the input queue and leave more publishes waiting for space in it.
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
+		<-metrics.blocked
+		for i := 0; i < inputQueueSize; i++ {
+			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
+		}
+		const waiting = 20
+		for i := 0; i < waiting; i++ {
+			go publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
+		}
+		time.Sleep(time.Millisecond * 100) // no good way to know when they are all waiting
+
+		close(publisher.closer)
+		close(metrics.release)
+		publisher.wg.Wait()
+
+		r := helpers.RequireValue(t, requestsCh, time.Second)
+		uncompressed, err := util.DecompressGzipData(r.Body)
+		assert.NoError(t, err)
+		var events []string
+		assert.NoError(t, json.Unmarshal(uncompressed, &events))
+		assert.Len(t, events, 1+inputQueueSize+waiting)
+	})
+}
+
+func TestHTTPEventPublisherDoesNotBlockAfterClose(t *testing.T) {
+	publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default())
+	publisher.Close()
+
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < inputQueueSize+1; i++ {
+			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"too late"`))
+		}
+		publisher.Flush()
+		close(done)
+	}()
+	helpers.AssertChannelClosed(t, done, time.Second, "publisher blocked after it was closed")
+}
