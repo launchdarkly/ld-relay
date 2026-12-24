@@ -92,6 +92,8 @@ type HTTPEventPublisher struct {
 	closeOnce   sync.Once
 	wg          sync.WaitGroup
 	inputQueue  chan interface{}
+	// stopped is closed once the event loop has exited, after which nothing reads inputQueue.
+	stopped chan struct{}
 
 	// cooldown governs whether a flush actually delivers or is discarded as a no-op. On an
 	// unexpected delivery failure (such as an invalid SDK key) it opens a bounded, self-recovering
@@ -211,6 +213,7 @@ func NewHTTPEventPublisher(authKey credential.SDKCredential, httpConfig httpconf
 		closer:      closer,
 		capacity:    defaultCapacity,
 		inputQueue:  inputQueue,
+		stopped:     make(chan struct{}),
 		logger:      logger,
 	}
 
@@ -262,6 +265,22 @@ func NewHTTPEventPublisher(authKey credential.SDKCredential, httpConfig httpconf
 				}
 			}
 			ticker.Stop()
+		DrainLoop:
+			for {
+				select {
+				case e := <-inputQueue:
+					switch e := e.(type) {
+					case flush:
+						p.flush()
+					case eventBatch:
+						p.append(e)
+					}
+				default:
+					break DrainLoop
+				}
+			}
+			close(p.stopped)
+			p.flush()
 			p.wg.Done()
 			break
 		}
@@ -324,11 +343,20 @@ func (p *HTTPEventPublisher) ReplaceCredential(newCredential credential.SDKCrede
 }
 
 func (p *HTTPEventPublisher) Publish(metadata EventPayloadMetadata, events ...json.RawMessage) { //nolint:revive // method is already documented in interface
-	p.inputQueue <- eventBatch{metadata, events}
+	p.enqueue(eventBatch{metadata, events})
 }
 
 func (p *HTTPEventPublisher) Flush() { //nolint:revive // method is already documented in interface
-	p.inputQueue <- flush{}
+	p.enqueue(flush{})
+}
+
+// enqueue sends a message to the event loop. Once the loop has exited the message is discarded, because
+// waiting for space in a queue that nothing reads would block the caller forever.
+func (p *HTTPEventPublisher) enqueue(message interface{}) {
+	select {
+	case p.inputQueue <- message:
+	case <-p.stopped:
+	}
 }
 
 func (p *HTTPEventPublisher) flush() {

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/launchdarkly/ld-relay/v9/config"
@@ -16,6 +17,7 @@ import (
 	"github.com/launchdarkly/ld-relay/v9/internal/util"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldlogtest"
+	ldevents "github.com/launchdarkly/go-sdk-events/v3"
 	helpers "github.com/launchdarkly/go-test-helpers/v3"
 	"github.com/launchdarkly/go-test-helpers/v3/httphelpers"
 	m "github.com/launchdarkly/go-test-helpers/v3/matchers"
@@ -527,4 +529,86 @@ func TestHTTPEventPublisherInitialCapacityGrowsToCapacity(t *testing.T) {
 		// The queue grew from the initial capacity of 1 up to the capacity of 3, then dropped "d".
 		m.In(t).Assert(uncompressed, m.JSONStrEqual(`["a","b","c"]`))
 	})
+}
+
+func TestHTTPEventPublisherCloseFlushesBufferedEvents(t *testing.T) {
+	mockLog := ldlogtest.NewMockLog()
+	defer mockLog.DumpIfTestFailed(t)
+	handler, requestsCh := httphelpers.RecordingHandler(httphelpers.HandlerWithStatus(202))
+	httphelpers.WithServer(handler, func(server *httptest.Server) {
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
+			OptionBaseURI(server.URL))
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"hello"`))
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"hello again"`))
+		publisher.Close()
+
+		r := helpers.RequireValue(t, requestsCh, time.Second)
+		assert.Equal(t, "/bulk", r.Request.URL.Path)
+		assert.Equal(t, string(testSDKKey), r.Request.Header.Get("Authorization"))
+
+		uncompressed, err := util.DecompressGzipData(r.Body)
+		assert.NoError(t, err)
+		m.In(t).Assert(uncompressed, m.JSONStrEqual(`["hello", "hello again"]`))
+	})
+}
+
+// blockingEventMetrics holds up the publisher's event loop the first time it reports pending events,
+// and counts the events that flushes discard.
+type blockingEventMetrics struct {
+	NoOpEventMetrics
+	once      sync.Once
+	release   chan struct{}
+	discarded int
+}
+
+func (b *blockingEventMetrics) RecordPendingEvents(int) {
+	b.once.Do(func() { <-b.release })
+}
+
+func (b *blockingEventMetrics) RecordEventsFailedSend(count int, _ EventSendFailureMetadata) {
+	b.discarded += count
+}
+
+func TestHTTPEventPublisherCloseFlushesPublishesWaitingOnFullQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// During a cooldown, a flush discards its events and reports how many. That is enough to see which
+		// events the final flush includes, without a server.
+		cooldown := ldevents.NewDeliveryCooldownTracker()
+		cooldown.RecordUnexpectedFailure(cooldown.BeginDelivery())
+		metrics := &blockingEventMetrics{release: make(chan struct{})}
+		publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default(),
+			optionCooldown{cooldown: cooldown}, OptionEventMetrics{EventMetrics: metrics})
+
+		// With the event loop held up, fill the input queue and leave more publishes waiting for space in it.
+		publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
+		synctest.Wait()
+		for i := 0; i < inputQueueSize; i++ {
+			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
+		}
+		const waiting = 20
+		for i := 0; i < waiting; i++ {
+			go publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"x"`))
+		}
+		go publisher.Close()
+		synctest.Wait()
+
+		close(metrics.release)
+		synctest.Wait()
+		assert.Equal(t, 1+inputQueueSize+waiting, metrics.discarded)
+	})
+}
+
+func TestHTTPEventPublisherDoesNotBlockAfterClose(t *testing.T) {
+	publisher, _ := NewHTTPEventPublisher(testSDKKey, defaultHTTPConfig(), slog.Default())
+	publisher.Close()
+
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < inputQueueSize+1; i++ {
+			publisher.Publish(EventPayloadMetadata{}, json.RawMessage(`"too late"`))
+		}
+		publisher.Flush()
+		close(done)
+	}()
+	helpers.AssertChannelClosed(t, done, time.Second, "publisher blocked after it was closed")
 }
