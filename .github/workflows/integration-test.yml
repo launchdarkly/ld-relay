@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     name: ${{ format('Integration Tests - {0} (Go {1})', inputs.environment, inputs.go-version) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.branch }}
 

@@ -43,7 +43,7 @@ jobs:
           redis: ${{ inputs.redis }}
           valkey: ${{ inputs.valkey }}
           valkey_port: ${{ inputs.valkey_port }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Setup Go ${{ inputs.go-version }}
         uses: actions/setup-go@v7
         with:
@@ -62,7 +62,7 @@ jobs:
     name: ${{ format('Benchmarks ({0})', inputs.store) }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/benchmarks
         with:
           go-version: ${{ inputs.go-version }}
