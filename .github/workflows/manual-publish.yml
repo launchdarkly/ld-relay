@@ -41,7 +41,7 @@ jobs:
     outputs:
       images_and_digests: ${{ steps.publish.outputs.images_and_digests }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Setup Go ${{ needs.go-versions.outputs.latest }}
